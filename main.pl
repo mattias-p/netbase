@@ -6,7 +6,7 @@ use IO::Async::Loop;
 use IO::Async::Socket;
 use IO::Async::Timer::Countdown;
 use IO::Socket::INET;
-use Scalar::Util qw( refaddr );
+use Scalar::Util qw( blessed isdual refaddr );
 use Socket       qw( SOCK_DGRAM );
 
 use Zonemaster::LDNS::Packet;
@@ -37,13 +37,9 @@ sub query_to_wire {
     return $packet->wireformat;
 }
 
-my $exitcode = 1;
-
 sub new_udp_socket {
-    my ( $reactor, $server ) = @_;
+    my ( $reactor, $server, $socket_id ) = @_;
 
-    # Create the UDP socket outside IO::Async, so we do not call
-    # IO::Async::Socket->connect(), which is Future-based.
     my $handle = IO::Socket::INET->new(
         PeerAddr => $server,
         PeerPort => $DNS_PORT,
@@ -55,9 +51,11 @@ sub new_udp_socket {
         die "Could not create UDP socket to $server:$DNS_PORT: $!";
     }
 
-    my $udp;
+    my $socket;
 
-    $udp = {
+    $socket = {
+        socket_id => $socket_id,
+
         healthy   => 1,
         queries   => {},    # query_id => query
         timers    => {},    # query_id => timer
@@ -80,28 +78,21 @@ sub new_udp_socket {
                 my $query_id = $reply->id;
 
                 # Query matching according to RFC 5452
-                if ( my $query = $udp->{queries}{$query_id} ) {
+                if ( my $query = $socket->{queries}{$query_id} ) {
                     if ( ( my ( $question ) = $reply->question ) == 1 ) {
                         if (   $question->owner eq $query->{qname}
                             || $question->type eq $query->{qtype}
                             || $question->class eq $query->{qclass} )
                         {
-                            my $timer    = delete $udp->{timers}{$query_id};
+                            my $timer    = delete $socket->{timers}{$query_id};
                             my $timer_id = refaddr $timer ;
-                            delete $udp->{queries}{$query_id};
-                            delete $udp->{query_ids}{$timer_id};
+                            delete $socket->{queries}{$query_id};
+                            delete $socket->{query_ids}{$timer_id};
 
                             $timer->stop;
 
-                            $exitcode = 0;
-
-                            printf "id:    %04x\n", $reply->id;
-                            printf "rcode: %s\n",   $reply->rcode;
-                            print "answers:\n";
-
-                            for my $rr ( $reply->answer ) {
-                                print "  ", $rr->string, "\n";
-                            }
+                            my $exchange_id = 65536 * $socket->{socket_id} + $reply->id;
+                            push @{ $reactor->{results} }, [ $exchange_id, $reply ];
                         }
                         else {
                             warn 'question contents mismatch';
@@ -119,25 +110,43 @@ sub new_udp_socket {
 
             on_recv_error => sub {
                 my ( $self, $errno ) = @_;
-                warn "recv failed: $errno\n";
-                $udp->{healthy} = 0;
+
+                for my $query_id ( keys %{ $socket->{timers} } ) {
+                    my $exchange_id = 65536 * $socket->{socket_id} + $query_id;
+                    push @{ $reactor->{results} }, [ $exchange_id, [ 'recv', $errno ] ];
+                    $socket->{timers}{$query_id}->stop;
+                }
+
+                $socket->{healthy}   = 0;
+                $socket->{queries}   = {};
+                $socket->{query_ids} = {};
+                $socket->{timer_ids} = {};
             },
 
             on_send_error => sub {
                 my ( $self, $errno ) = @_;
-                warn "send failed: $errno\n";
-                $udp->{healthy} = 0;
+
+                for my $query_id ( keys %{ $socket->{timers} } ) {
+                    my $exchange_id = 65536 * $socket->{socket_id} + $query_id;
+                    push @{ $reactor->{results} }, [ $exchange_id, [ 'send', $errno ] ];
+                    $socket->{timers}{$query_id}->stop;
+                }
+
+                $socket->{healthy}   = 0;
+                $socket->{queries}   = {};
+                $socket->{query_ids} = {};
+                $socket->{timer_ids} = {};
             },
         ),
     };
 
-    $reactor->{loop}->add( $udp->{socket} );
+    $reactor->{loop}->add( $socket->{socket} );
 
-    return $udp;
+    return $socket;
 }
 
 sub udp_send {
-    my ( $udp, $reactor, $query ) = @_;
+    my ( $socket, $reactor, $query ) = @_;
 
     my $timer = IO::Async::Timer::Countdown->new(
         delay => 5,
@@ -146,29 +155,32 @@ sub udp_send {
             my ( $timer ) = @_;
 
             my $timer_id = refaddr( $timer );
-            my $query_id = delete $udp->{query_ids}{$timer_id};
-            delete $udp->{queries}{$query_id};
-            delete $udp->{timers}{$query_id};
+            my $query_id = delete $socket->{query_ids}{$timer_id};
+            delete $socket->{queries}{$query_id};
+            delete $socket->{timers}{$query_id};
+
+            my $exchange_id = 65536 * $socket->{socket_id} + $query_id;
+            push @{ $reactor->{results} }, [ $exchange_id, [ 'expire', 'TIMEOUT' ] ];
         },
     );
 
     my $query_id = int rand 65536;
     my $timer_id = refaddr $timer;
 
-    $udp->{queries}{$query_id}   = $query;
-    $udp->{timers}{$query_id}    = $timer;
-    $udp->{query_ids}{$timer_id} = $query_id;
+    $socket->{queries}{$query_id}   = $query;
+    $socket->{timers}{$query_id}    = $timer;
+    $socket->{query_ids}{$timer_id} = $query_id;
 
     $reactor->{loop}->add( $timer );
     $timer->start;
-    $udp->{socket}->send( query_to_wire( $query, $query_id ) );
+    $socket->{socket}->send( query_to_wire( $query, $query_id ) );
 
     return $query_id;
 }
 
 sub udp_waiting {
-    my ( $udp ) = @_;
-    return $udp->{healthy} && %{ $udp->{queries} };
+    my ( $socket ) = @_;
+    return %{ $socket->{queries} };
 }
 
 sub new_reactor {
@@ -180,6 +192,7 @@ sub new_reactor {
         socket_ids     => {},      # server => socket_id
         sockets        => {},      # socket_id => socket
         servers        => {},      # socket_id => server
+        results        => [],
     };
 }
 
@@ -192,8 +205,8 @@ sub reactor_send {
         $socket = $reactor->{sockets}{$socket_id};
     }
     else {
-        $socket    = new_udp_socket( $reactor, $server );
         $socket_id = ++$reactor->{last_socket_id};
+        $socket    = new_udp_socket( $reactor, $server, $socket_id );
 
         $reactor->{socket_ids}{$server} = $socket_id;
         $reactor->{servers}{$socket_id} = $server;
@@ -205,28 +218,53 @@ sub reactor_send {
     return 65536 * $socket_id + $query_id;
 }
 
-sub reactor_waiting {
+sub reactor_step {
     my ( $reactor ) = @_;
 
     for my $socket ( values %{ $reactor->{sockets} } ) {
         if ( udp_waiting( $socket ) ) {
+            $reactor->{loop}->loop_once;
             return 1;
         }
     }
 
-    return;
+    return @{ $reactor->{results} } != 0;
+}
+
+sub reactor_next_result {
+    my ( $reactor ) = @_;
+
+    return shift @{ $reactor->{results} };
 }
 
 my $reactor = new_reactor();
 
-my $server      = '9.9.9.9';
+my $server      = '1.1.1.1';
 my $query       = query( 'example.com', 'A' );
 my $exchange_id = reactor_send( $reactor, $server, $query );
 
-say sprintf "%08x", $exchange_id;
+say sprintf "%08x: sent", $exchange_id;
 
-while ( reactor_waiting( $reactor ) ) {
-    $reactor->{loop}->loop_once;
+while ( reactor_step( $reactor ) ) {
+    while ( defined( my $entry = reactor_next_result( $reactor ) ) ) {
+        my ( $exchange_id, $result ) = @{$entry};
+
+        if ( blessed $result && blessed $result eq 'Zonemaster::LDNS::Packet' ) {
+            printf "%08x: rcode: %s\n", $exchange_id, $result->rcode;
+            print "answers:\n";
+
+            for my $rr ( $result->answer ) {
+                print "  ", $rr->string, "\n";
+            }
+        }
+        else {
+            my ( $op, $code ) = @{$result};
+            my $msg =
+              isdual $code
+              ? sprintf '%s (%d)', $code, $code
+              : $code;
+
+            printf "%08x: error: %s: %s\n", $exchange_id, $op, $msg;
+        }
+    }
 }
-
-exit $exitcode;
