@@ -10,15 +10,30 @@ use Socket qw(SOCK_DGRAM);
 
 use Zonemaster::LDNS::Packet;
 
-my $server = '9.9.9.9';    # Quad9
-my $port   = 53;           # classic DNS over UDP
-my $qname  = shift // 'example.com';
-my $qtype  = shift // 'A';
+our $DNS_PORT = 53;
+
+sub query {
+    my ( $qname, $qtype ) = @_;
+    return {
+        qname => $qname,
+        qtype => $qtype,
+    };
+}
+
+sub request {
+    my ( $server, $query ) = @_;
+    return {
+        server => $server,
+        query  => $query,
+    };
+}
+
+my $request = request( '9.9.9.9', query( 'example.com', 'A' ) );
 
 my $loop = IO::Async::Loop->new;
 
 # Build a DNS query packet.
-my $query = Zonemaster::LDNS::Packet->new( $qname, $qtype, 'IN' );
+my $query = Zonemaster::LDNS::Packet->new( $request->{query}{qname}, $request->{query}{qtype}, 'IN' );
 
 # Set an ID explicitly so we can reject unrelated replies.
 my $query_id = int rand 65536;
@@ -30,11 +45,11 @@ $query->rd( 1 );
 # Create the UDP socket outside IO::Async, so we do not call
 # IO::Async::Socket->connect(), which is Future-based.
 my $udp = IO::Socket::INET->new(
-    PeerAddr => $server,
-    PeerPort => $port,
+    PeerAddr => $request->{server},
+    PeerPort => $DNS_PORT,
     Proto    => 'udp',
     Type     => SOCK_DGRAM,
-) or die "Could not create UDP socket to $server:$port: $!";
+) or die "Could not create UDP socket to $request->{server}:$DNS_PORT: $!";
 
 my $finished = 0;
 my $exitcode = 1;
@@ -94,7 +109,7 @@ $timer = IO::Async::Timer::Countdown->new(
 
     on_expire => sub {
         return if $finished;
-        warn "timeout waiting for DNS response from $server\n";
+        warn "timeout waiting for DNS response from $request->{server}\n";
         $finished = 1;
         $done     = 1;
     },
