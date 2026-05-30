@@ -39,7 +39,7 @@ sub query_to_wire {
 
 my $exitcode = 1;
 
-sub udp_socket {
+sub new_udp_socket {
     my ( $reactor, $server ) = @_;
 
     # Create the UDP socket outside IO::Async, so we do not call
@@ -95,7 +95,8 @@ sub udp_socket {
 
                             $exitcode = 0;
 
-                            print "rcode: ", $reply->rcode, "\n";
+                            printf "id:    %04x\n", $reply->id;
+                            printf "rcode: %s\n",   $reply->rcode;
                             print "answers:\n";
 
                             for my $rr ( $reply->answer ) {
@@ -161,6 +162,8 @@ sub udp_send {
     $reactor->{loop}->add( $timer );
     $timer->start;
     $udp->{socket}->send( query_to_wire( $query, $query_id ) );
+
+    return $query_id;
 }
 
 sub udp_waiting {
@@ -168,27 +171,45 @@ sub udp_waiting {
     return $udp->{healthy} && %{ $udp->{queries} };
 }
 
-sub reactor {
+sub new_reactor {
     my $loop = IO::Async::Loop->new;
 
     return {
-        loop => $loop,
-        udps => {},
+        loop           => $loop,
+        last_socket_id => 0,
+        socket_ids     => {},      # server => socket_id
+        sockets        => {},      # socket_id => socket
+        servers        => {},      # socket_id => server
     };
 }
 
 sub reactor_send {
     my ( $reactor, $server, $query ) = @_;
 
-    my $udp = ( $reactor->{udps}{$server} //= udp_socket( $reactor, $server ) );
-    udp_send( $udp, $reactor, $query );
+    my $socket_id;
+    my $socket;
+    if ( defined( $socket_id = $reactor->{socket_ids}{$server} ) ) {
+        $socket = $reactor->{sockets}{$socket_id};
+    }
+    else {
+        $socket    = new_udp_socket( $reactor, $server );
+        $socket_id = ++$reactor->{last_socket_id};
+
+        $reactor->{socket_ids}{$server} = $socket_id;
+        $reactor->{servers}{$socket_id} = $server;
+        $reactor->{sockets}{$socket_id} = $socket;
+    }
+
+    my $query_id = udp_send( $socket, $reactor, $query );
+
+    return 65536 * $socket_id + $query_id;
 }
 
 sub reactor_waiting {
     my ( $reactor ) = @_;
 
-    for my $udp ( values %{ $reactor->{udps} } ) {
-        if ( udp_waiting( $udp ) ) {
+    for my $socket ( values %{ $reactor->{sockets} } ) {
+        if ( udp_waiting( $socket ) ) {
             return 1;
         }
     }
@@ -196,11 +217,13 @@ sub reactor_waiting {
     return;
 }
 
-my $reactor = reactor();
+my $reactor = new_reactor();
 
-my $server = '9.9.9.9';
-my $query  = query( 'example.com', 'A' );
-reactor_send( $reactor, $server, $query );
+my $server      = '9.9.9.9';
+my $query       = query( 'example.com', 'A' );
+my $exchange_id = reactor_send( $reactor, $server, $query );
+
+say sprintf "%08x", $exchange_id;
 
 while ( reactor_waiting( $reactor ) ) {
     $reactor->{loop}->loop_once;
