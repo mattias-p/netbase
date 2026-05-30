@@ -41,6 +41,7 @@ my $exitcode = 1;
 
 my $socket;
 my $timer;
+my $done = 0;
 
 $socket = IO::Async::Socket->new(
     handle    => $udp,
@@ -70,21 +71,21 @@ $socket = IO::Async::Socket->new(
         }
 
         $timer->stop if $timer;
-        $loop->stop;
+        $done = 1;
     },
 
     on_recv_error => sub {
         my ( $self, $errno ) = @_;
         warn "recv failed: $errno\n";
         $finished = 1;
-        $loop->stop;
+        $done     = 1;
     },
 
     on_send_error => sub {
         my ( $self, $errno ) = @_;
         warn "send failed: $errno\n";
         $finished = 1;
-        $loop->stop;
+        $done     = 1;
     },
 );
 
@@ -95,7 +96,7 @@ $timer = IO::Async::Timer::Countdown->new(
         return if $finished;
         warn "timeout waiting for DNS response from $server\n";
         $finished = 1;
-        $loop->stop;
+        $done     = 1;
     },
 );
 
@@ -106,6 +107,8 @@ $timer->start;
 
 $socket->send( $query->wireformat );
 
-$loop->run;
+while ( !$done ) {
+    $loop->loop_once;
+}
 
 exit $exitcode;
