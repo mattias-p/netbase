@@ -88,6 +88,12 @@ sub next_result {
 
         if ( !$socket->is_healthy ) {
             delete $self->{socket_ids}{ $socket->dest_id };
+
+            if ( !$socket->is_waiting ) {
+                delete $self->{servers}{$socket_id};
+                delete $self->{sockets}{$socket_id};
+                $self->{loop}->remove( $socket );
+            }
         }
 
         return [ $exchange_id, $result ];
