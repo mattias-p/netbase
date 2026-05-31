@@ -6,8 +6,11 @@ use Scalar::Util qw( blessed isdual );
 use My::Query;
 use My::Destination;
 use My::Reactor;
+use My::Resubmit;
 
-my $reactor = My::Reactor->new();
+my $reactor;
+$reactor = My::Reactor->new();
+$reactor = My::Resubmit->new( $reactor );
 
 my $dest        = My::Destination->new( '9.9.9.9', 'tcp' );
 my $query       = My::Query->new( 'exempel.se', 'SOA' );

@@ -50,7 +50,7 @@ sub submit {
         $socket = $self->{sockets}{$socket_id};
     }
     else {
-        $socket_id = ++$self->{last_socket_id};
+        $socket_id = $self->new_socket_id;
         $socket =
             $dest->{proto} eq 'udp' ? My::Udp->new( $self, $dest, $socket_id )
           : $dest->{proto} eq 'tcp' ? My::Tcp->new( $self, $dest, $socket_id )
@@ -100,6 +100,12 @@ sub next_result {
     }
 
     return;
+}
+
+sub new_socket_id {
+    my ( $self ) = @_;
+
+    return ++$self->{last_socket_id};
 }
 
 1;

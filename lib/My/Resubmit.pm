@@ -1,0 +1,97 @@
+package My::Resubmit;
+use v5.26;
+use warnings;
+
+use Errno qw(
+  ECONNABORTED
+  ECONNREFUSED
+  ECONNRESET
+  EHOSTUNREACH
+  ENETUNREACH
+  ENOTCONN
+  EPIPE
+  ETIMEDOUT
+);
+use Scalar::Util qw( blessed );
+
+sub new {
+    my ( $class, $reactor, %params ) = @_;
+
+    my $obj = {
+        inner     => $reactor,
+        max_tries => ( $params{max_tries} // 3 ),
+        exchanges => {},
+        tries     => {},
+    };
+
+    return bless $obj, $class;
+}
+
+sub step {
+    my ( $self ) = @_;
+
+    return $self->{inner}->step;
+}
+
+sub next_result {
+    my ( $self ) = @_;
+
+    while ( my $result = $self->{inner}->next_result ) {
+        if ( !defined $result ) {
+            return;
+        }
+
+        my ( $exchange_id, $event ) = @{$result};
+        if ( is_connection_error( $event ) ) {
+            my $orig_id = $self->{exchanges}{$exchange_id};
+            if ( ++$self->{tries}{$orig_id} < $self->{max_tries} ) {
+                my $query = $self->{queries}{$orig_id};
+                my $dest  = $self->{dests}{$orig_id};
+                $self->{inner}->submit( $dest, $query );
+                next;
+            }
+        }
+
+        my $orig_id = delete $self->{exchanges}{$exchange_id};
+        delete $self->{tries}{$orig_id};
+        delete $self->{queries}{$orig_id};
+        delete $self->{dests}{$orig_id};
+
+        return [ $orig_id, $event ];
+    }
+}
+
+sub submit {
+    my ( $self, $dest, $query ) = @_;
+
+    my $exchange_id = $self->{inner}->submit( $dest, $query );
+
+    $self->{exchanges}{$exchange_id} = $exchange_id;
+    $self->{queries}{$exchange_id}   = $query;
+    $self->{dests}{$exchange_id}     = $dest;
+    $self->{tries}{$exchange_id}     = 0;
+
+    return $exchange_id;
+}
+
+sub is_connection_error {
+    my ( $event ) = @_;
+
+    if ( blessed $event && blessed $event eq 'Zonemaster::LDNS::Packet' ) {
+        return 0;
+    }
+
+    my ( $_op, $err ) = @{$event};
+
+    return dualvar( $err )
+      && ( $err eq ECONNABORTED
+        || $err eq ECONNREFUSED
+        || $err eq ECONNRESET
+        || $err eq EHOSTUNREACH
+        || $err eq ENETUNREACH
+        || $err eq ENOTCONN
+        || $err eq EPIPE
+        || $err eq ETIMEDOUT );
+}
+
+1;
