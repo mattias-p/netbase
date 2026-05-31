@@ -13,6 +13,7 @@ sub new {
     my $obj = {
         loop           => $loop,
         last_socket_id => 0,
+        num_pending    => 0,
         socket_ids     => {},      # dest_id => socket_id
         sockets        => {},      # socket_id => socket
         servers        => {},      # socket_id => dest_id
@@ -34,6 +35,7 @@ sub add_result {
     my ( $self, $exchange_id, $result ) = @_;
 
     push @{ $self->{results} }, [ $exchange_id, $result ];
+    $self->{num_pending}--;
 
     return;
 }
@@ -60,6 +62,7 @@ sub submit {
     }
 
     my $query_id = $socket->transmit( $self, $query );
+    $self->{num_pending}++;
 
     return 65536 * $socket_id + $query_id;
 }
@@ -67,14 +70,11 @@ sub submit {
 sub step {
     my ( $self ) = @_;
 
-    for my $socket ( values %{ $self->{sockets} } ) {
-        if ( $socket->is_waiting ) {
-            $self->{loop}->loop_once;
-            return 1;
-        }
+    if ( $self->{num_pending} ) {
+        $self->{loop}->loop_once;
     }
 
-    return @{ $self->{results} } != 0;
+    return $self->{num_pending} > 0 || @{ $self->{results} } > 0;
 }
 
 sub next_result {
