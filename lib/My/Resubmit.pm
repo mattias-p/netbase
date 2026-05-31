@@ -12,7 +12,7 @@ use Errno qw(
   EPIPE
   ETIMEDOUT
 );
-use Scalar::Util qw( blessed );
+use Scalar::Util qw( blessed isdual );
 
 sub new {
     my ( $class, $reactor, %params ) = @_;
@@ -47,7 +47,12 @@ sub next_result {
             if ( ++$self->{tries}{$orig_id} < $self->{max_tries} ) {
                 my $query = $self->{queries}{$orig_id};
                 my $dest  = $self->{dests}{$orig_id};
-                $self->{inner}->submit( $dest, $query );
+
+                my $new_exchange_id = $self->{inner}->submit( $dest, $query );
+
+                delete $self->{exchanges}{$exchange_id};
+                $self->{exchanges}{$new_exchange_id} = $orig_id;
+
                 next;
             }
         }
@@ -74,6 +79,12 @@ sub submit {
     return $exchange_id;
 }
 
+sub new_socket_id {
+    my ( $self ) = @_;
+
+    return $self->{inner}->new_socket_id;
+}
+
 sub is_connection_error {
     my ( $event ) = @_;
 
@@ -83,15 +94,17 @@ sub is_connection_error {
 
     my ( $_op, $err ) = @{$event};
 
-    return dualvar( $err )
-      && ( $err eq ECONNABORTED
-        || $err eq ECONNREFUSED
-        || $err eq ECONNRESET
-        || $err eq EHOSTUNREACH
-        || $err eq ENETUNREACH
-        || $err eq ENOTCONN
-        || $err eq EPIPE
-        || $err eq ETIMEDOUT );
+    return isdual( $err )
+      ? ( $err eq ECONNABORTED
+          || $err eq ECONNREFUSED
+          || $err eq ECONNRESET
+          || $err eq EHOSTUNREACH
+          || $err eq ENETUNREACH
+          || $err eq ENOTCONN
+          || $err eq EPIPE
+          || $err eq ETIMEDOUT )
+      : (    $err eq 'TIMEOUT'
+          || $err eq 'EOF' );
 }
 
 1;

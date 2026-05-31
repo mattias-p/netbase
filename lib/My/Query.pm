@@ -2,6 +2,8 @@ package My::Query;
 use v5.26;
 use warnings;
 
+use Zonemaster::LDNS::Packet;
+
 sub new {
     my ( $class, $qname, $qtype ) = @_;
 

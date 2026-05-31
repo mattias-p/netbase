@@ -12,7 +12,7 @@ use Errno qw(
   EPIPE
   ETIMEDOUT
 );
-use Scalar::Util qw( blessed );
+use Scalar::Util qw( blessed isdual );
 
 sub new {
     my ( $class, $reactor, %params ) = @_;
@@ -63,7 +63,7 @@ sub submit {
     if ( my $event = $self->{events}{ $dest->string } ) {
         my $exchange_id = 65536 * $self->{socket_id} + ++$self->{query_id};
         push @{ $self->{results} }, [ $exchange_id, $event ];
-        return;
+        return $exchange_id;
     }
 
     my $exchange_id = $self->{inner}->submit( $dest, $query );
@@ -79,7 +79,7 @@ sub new_socket_id {
     return $self->{inner}->new_socket_id;
 }
 
-sub is_connection_error {
+sub is_destination_error {
     my ( $event ) = @_;
 
     if ( blessed $event && blessed $event eq 'Zonemaster::LDNS::Packet' ) {
@@ -88,7 +88,7 @@ sub is_connection_error {
 
     my ( $_op, $err ) = @{$event};
 
-    return dualvar( $err )
+    return isdual( $err )
       && ( $err eq ECONNABORTED
         || $err eq ECONNREFUSED );
 }

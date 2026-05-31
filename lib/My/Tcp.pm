@@ -76,10 +76,13 @@ sub new {
                     delete $obj->{query_ids}{$timer_id};
 
                     $timer->stop;
+                    $reactor->remove_notifier( $timer );
 
                     my $exchange_id = 65536 * $obj->{socket_id} + $reply->id;
                     $reactor->add_result( $exchange_id, $reply );
                 }
+
+                return 1;
             },
 
             on_read_eof => sub {
@@ -88,7 +91,10 @@ sub new {
                 for my $query_id ( keys %{ $obj->{timers} } ) {
                     my $exchange_id = 65536 * $obj->{socket_id} + $query_id;
                     $reactor->add_result( $exchange_id, [ 'read', 'EOF' ] );
-                    $obj->{timers}{$query_id}->stop;
+                    my $timer = $obj->{timers}{$query_id};
+
+                    $timer->stop;
+                    $reactor->remove_notifier( $timer );
                 }
 
                 $obj->{healthy}   = 0;
@@ -105,7 +111,10 @@ sub new {
                 for my $query_id ( keys %{ $obj->{timers} } ) {
                     my $exchange_id = 65536 * $obj->{socket_id} + $query_id;
                     $reactor->add_result( $exchange_id, [ 'read', $errno ] );
-                    $obj->{timers}{$query_id}->stop;
+                    my $timer = $obj->{timers}{$query_id};
+
+                    $timer->stop;
+                    $reactor->remove_notifier( $timer );
                 }
 
                 $obj->{healthy}   = 0;
@@ -163,6 +172,8 @@ sub transmit {
             my $query_id = delete $self->{query_ids}{$timer_id};
             delete $self->{queries}{$query_id};
             delete $self->{timers}{$query_id};
+
+            $reactor->remove_notifier( $timer );
 
             my $exchange_id = 65536 * $self->{socket_id} + $query_id;
             $reactor->add_result( $exchange_id, $self->{default_error} );

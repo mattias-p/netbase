@@ -31,6 +31,14 @@ sub add_notifier {
     return;
 }
 
+sub remove_notifier {
+    my ( $self, $notifier ) = @_;
+
+    $self->{loop}->remove( $notifier );
+
+    return;
+}
+
 sub add_result {
     my ( $self, $exchange_id, $result ) = @_;
 
@@ -92,7 +100,7 @@ sub next_result {
             if ( !$socket->is_waiting ) {
                 delete $self->{servers}{$socket_id};
                 delete $self->{sockets}{$socket_id};
-                $self->{loop}->remove( $socket );
+                $self->{loop}->remove( $socket->socket );
             }
         }
 
