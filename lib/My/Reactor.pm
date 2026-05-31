@@ -50,8 +50,8 @@ sub submit {
     else {
         $socket_id = ++$self->{last_socket_id};
         $socket =
-            $dest->{proto} eq 'udp' ? My::Udp->new( $self, $dest->{addr}, $socket_id )
-          : $dest->{proto} eq 'tcp' ? My::Tcp->new( $self, $dest->{addr}, $socket_id )
+            $dest->{proto} eq 'udp' ? My::Udp->new( $self, $dest, $socket_id )
+          : $dest->{proto} eq 'tcp' ? My::Tcp->new( $self, $dest, $socket_id )
           :                           die "unsupported protocol";
 
         $self->{socket_ids}{$dest_id} = $socket_id;
@@ -80,7 +80,20 @@ sub step {
 sub next_result {
     my ( $self ) = @_;
 
-    return shift @{ $self->{results} };
+    if ( @{ $self->{results} } ) {
+        my ( $exchange_id, $result ) = @{ shift @{ $self->{results} } };
+
+        my $socket_id = $exchange_id >> 16;
+        my $socket    = $self->{sockets}{$socket_id};
+
+        if ( !$socket->is_healthy ) {
+            delete $self->{socket_ids}{ $socket->dest_id };
+        }
+
+        return [ $exchange_id, $result ];
+    }
+
+    return;
 }
 
 1;

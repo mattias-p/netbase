@@ -14,10 +14,10 @@ use Zonemaster::LDNS::Packet;
 our $DNS_PORT = 53;
 
 sub new {
-    my ( $class, $reactor, $addr, $socket_id ) = @_;
+    my ( $class, $reactor, $dest, $socket_id ) = @_;
 
     my $handle = IO::Socket::INET->new(
-        PeerAddr => $addr,
+        PeerAddr => $dest->addr,
         PeerPort => $DNS_PORT,
         Proto    => 'tcp',
         Type     => SOCK_STREAM,
@@ -25,6 +25,7 @@ sub new {
     );
 
     if ( !defined $handle ) {
+        my $addr = $dest->addr;
         die "Could not create TCP socket to $addr:$DNS_PORT: $!";
     }
 
@@ -32,6 +33,7 @@ sub new {
 
     $obj = {
         socket_id => $socket_id,
+        dest_id   => $dest->string,
 
         healthy       => 1,
         default_error => [ 'expire', 'TIMEOUT' ],
@@ -134,6 +136,18 @@ sub socket {
     my ( $self ) = @_;
 
     $self->{socket};
+}
+
+sub is_healthy {
+    my ( $self ) = @_;
+
+    $self->{healthy};
+}
+
+sub dest_id {
+    my ( $self ) = @_;
+
+    $self->{dest_id};
 }
 
 sub transmit {

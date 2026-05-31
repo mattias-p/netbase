@@ -13,6 +13,12 @@ sub new {
     return bless $obj, $class;
 }
 
+sub addr {
+    my ( $self ) = @_;
+
+    return $self->{addr};
+}
+
 sub string {
     my ( $self ) = @_;
 
