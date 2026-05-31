@@ -14,17 +14,17 @@ use Zonemaster::LDNS::Packet;
 our $DNS_PORT = 53;
 
 sub new {
-    my ( $class, $reactor, $server, $socket_id ) = @_;
+    my ( $class, $reactor, $addr, $socket_id ) = @_;
 
     my $handle = IO::Socket::INET->new(
-        PeerAddr => $server,
+        PeerAddr => $addr,
         PeerPort => $DNS_PORT,
         Proto    => 'udp',
         Type     => SOCK_DGRAM,
     );
 
     if ( !defined $handle ) {
-        die "Could not create UDP socket to $server:$DNS_PORT: $!";
+        die "Could not create UDP socket to $addr:$DNS_PORT: $!";
     }
 
     my $obj;
@@ -44,8 +44,6 @@ sub new {
             on_recv => sub {
                 my ( $self, $dgram, $addr ) = @_;
 
-                warn 'x';
-
                 my $reply = eval { Zonemaster::LDNS::Packet->new_from_wireformat( $dgram ); };
 
                 if ( !$reply ) {
@@ -54,25 +52,18 @@ sub new {
                 }
 
                 my $query_id = $reply->id;
+                my $query    = $obj->{queries}{$query_id};
 
-                # Query matching according to RFC 5452
-                warn 'x';
-                if (   ( my $query = $obj->{queries}{$query_id} )
-                    && ( my ( $question ) = $reply->question ) == 1 )
-                {
-                    warn 'x';
-                    if ( $query->matches( $question ) ) {
-                        warn 'x';
-                        my $timer    = delete $obj->{timers}{$query_id};
-                        my $timer_id = refaddr $timer ;
-                        delete $obj->{queries}{$query_id};
-                        delete $obj->{query_ids}{$timer_id};
+                if ( defined $query && $query->matches_question( $reply ) ) {
+                    my $timer    = delete $obj->{timers}{$query_id};
+                    my $timer_id = refaddr $timer ;
+                    delete $obj->{queries}{$query_id};
+                    delete $obj->{query_ids}{$timer_id};
 
-                        $timer->stop;
+                    $timer->stop;
 
-                        my $exchange_id = 65536 * $obj->{socket_id} + $reply->id;
-                        $reactor->add_result( $exchange_id, $reply );
-                    }
+                    my $exchange_id = 65536 * $obj->{socket_id} + $reply->id;
+                    $reactor->add_result( $exchange_id, $reply );
                 }
             },
 
@@ -88,7 +79,7 @@ sub new {
                 $obj->{healthy}   = 0;
                 $obj->{queries}   = {};
                 $obj->{query_ids} = {};
-                $obj->{timer_ids} = {};
+                $obj->{timers}    = {};
             },
 
             on_send_error => sub {
@@ -103,7 +94,7 @@ sub new {
                 $obj->{healthy}   = 0;
                 $obj->{queries}   = {};
                 $obj->{query_ids} = {};
-                $obj->{timer_ids} = {};
+                $obj->{timers}    = {};
             },
         ),
     };
@@ -139,6 +130,11 @@ sub transmit {
     );
 
     my $query_id = int rand 65536;
+    for ( 0 .. 65536 ) {
+        last if !exists $self->{queries}{$query_id};
+        $query_id = ( $query_id + 1 ) % 65536;
+    }
+
     my $timer_id = refaddr $timer;
 
     $self->{queries}{$query_id}   = $query;

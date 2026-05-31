@@ -4,13 +4,14 @@ use warnings;
 
 use Scalar::Util qw( blessed isdual );
 use My::Query;
+use My::Destination;
 use My::Reactor;
 
 my $reactor = My::Reactor->new();
 
-my $server      = '1.1.1.1';
-my $query       = My::Query->new( 'example.com', 'A' );
-my $exchange_id = $reactor->submit( $server, $query );
+my $dest        = My::Destination->new( '9.9.9.9', 'tcp' );
+my $query       = My::Query->new( 'exempel.se', 'SOA' );
+my $exchange_id = $reactor->submit( $dest, $query );
 
 say sprintf "%08x: sent", $exchange_id;
 

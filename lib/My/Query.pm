@@ -17,6 +17,17 @@ sub new {
     return bless $obj, $class;
 }
 
+# Query matching according to RFC 5452
+sub matches_question {
+    my ( $self, $packet ) = @_;
+
+    if ( ( my ( $question ) = $packet->question ) == 1 ) {
+        return $self->matches( $question );
+    }
+
+    return;
+}
+
 sub matches {
     my ( $self, $rr ) = @_;
 

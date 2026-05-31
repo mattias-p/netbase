@@ -4,6 +4,7 @@ use warnings;
 
 use IO::Async::Loop;
 use My::Udp;
+use My::Tcp;
 
 sub new {
     my ( $class ) = @_;
@@ -12,9 +13,9 @@ sub new {
     my $obj = {
         loop           => $loop,
         last_socket_id => 0,
-        socket_ids     => {},      # server => socket_id
+        socket_ids     => {},      # dest_id => socket_id
         sockets        => {},      # socket_id => socket
-        servers        => {},      # socket_id => server
+        servers        => {},      # socket_id => dest_id
         results        => [],
     };
 
@@ -38,20 +39,24 @@ sub add_result {
 }
 
 sub submit {
-    my ( $self, $server, $query ) = @_;
+    my ( $self, $dest, $query ) = @_;
 
+    my $dest_id = $dest->string;
     my $socket_id;
     my $socket;
-    if ( defined( $socket_id = $self->{socket_ids}{$server} ) ) {
+    if ( defined( $socket_id = $self->{socket_ids}{$dest_id} ) ) {
         $socket = $self->{sockets}{$socket_id};
     }
     else {
         $socket_id = ++$self->{last_socket_id};
-        $socket    = My::Udp->new( $self, $server, $socket_id );
+        $socket =
+            $dest->{proto} eq 'udp' ? My::Udp->new( $self, $dest->{addr}, $socket_id )
+          : $dest->{proto} eq 'tcp' ? My::Tcp->new( $self, $dest->{addr}, $socket_id )
+          :                           die "unsupported protocol";
 
-        $self->{socket_ids}{$server} = $socket_id;
-        $self->{servers}{$socket_id} = $server;
-        $self->{sockets}{$socket_id} = $socket;
+        $self->{socket_ids}{$dest_id} = $socket_id;
+        $self->{servers}{$socket_id}  = $dest_id;
+        $self->{sockets}{$socket_id}  = $socket;
     }
 
     my $query_id = $socket->transmit( $self, $query );
