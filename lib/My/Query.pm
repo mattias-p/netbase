@@ -50,4 +50,15 @@ sub to_wire {
     return $packet->wireformat;
 }
 
+sub string {
+    my ( $self ) = @_;
+
+    my $rd =
+      $self->{rd}
+      ? "+rd"
+      : "+nord";
+
+    return sprintf "%s %s %s %s", $self->{qname}, $self->{qclass}, $self->{qtype}, $rd;
+}
+
 1;

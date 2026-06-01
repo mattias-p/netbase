@@ -3,6 +3,7 @@ use v5.26;
 use warnings;
 
 use My::Query;
+use My::Util qw( get_task_id );
 use IO::Async::Socket;
 use IO::Async::Timer::Countdown;
 use IO::Socket::INET;
@@ -65,7 +66,7 @@ sub new {
                     $timer->stop;
                     $reactor->remove_notifier( $timer );
 
-                    my $exchange_id = 65536 * $obj->{socket_id} + $reply->id;
+                    my $exchange_id = get_task_id( $obj->{socket_id}, $reply->id );
                     $reactor->add_result( $exchange_id, $reply );
                 }
             },
@@ -74,7 +75,7 @@ sub new {
                 my ( $self, $errno ) = @_;
 
                 for my $query_id ( keys %{ $obj->{timers} } ) {
-                    my $exchange_id = 65536 * $obj->{socket_id} + $query_id;
+                    my $exchange_id = get_task_id( $obj->{socket_id}, $query_id );
                     $reactor->add_result( $exchange_id, [ 'recv', $errno ] );
                     my $timer = $obj->{timers}{$query_id};
 
@@ -92,7 +93,7 @@ sub new {
                 my ( $self, $errno ) = @_;
 
                 for my $query_id ( keys %{ $obj->{timers} } ) {
-                    my $exchange_id = 65536 * $obj->{socket_id} + $query_id;
+                    my $exchange_id = get_task_id( $obj->{socket_id}, $query_id );
                     $reactor->add_result( $exchange_id, [ 'send', $errno ] );
                     my $timer = $obj->{timers}{$query_id};
 
@@ -131,7 +132,7 @@ sub dest_id {
     $self->{dest_id};
 }
 
-sub transmit {
+sub request {
     my ( $self, $reactor, $query ) = @_;
 
     my $timer = IO::Async::Timer::Countdown->new(
@@ -147,7 +148,7 @@ sub transmit {
 
             $reactor->remove_notifier( $timer );
 
-            my $exchange_id = 65536 * $self->{socket_id} + $query_id;
+            my $exchange_id = get_task_id( $self->{socket_id}, $query_id );
             $reactor->add_result( $exchange_id, [ 'expire', 'TIMEOUT' ] );
         },
     );
@@ -168,7 +169,9 @@ sub transmit {
     $timer->start;
     $self->{socket}->send( $query->to_wire( $query_id ) );
 
-    return $query_id;
+    my $exchange_id = get_task_id( $self->{socket_id}, $query_id );
+
+    return $exchange_id;
 }
 
 sub is_waiting {

@@ -2,9 +2,11 @@ package My::Reactor;
 use v5.26;
 use warnings;
 
+use Carp qw( croak );
 use IO::Async::Loop;
-use My::Udp;
 use My::Tcp;
+use My::Udp;
+use My::Util qw( brief_event log_exchange );
 
 sub new {
     my ( $class ) = @_;
@@ -34,6 +36,9 @@ sub add_notifier {
 sub remove_notifier {
     my ( $self, $notifier ) = @_;
 
+    $notifier    #
+      // croak "notifier must not be undef";
+
     $self->{loop}->remove( $notifier );
 
     return;
@@ -42,10 +47,33 @@ sub remove_notifier {
 sub add_result {
     my ( $self, $exchange_id, $result ) = @_;
 
+    my $socket_id = $exchange_id >> 16;
+    exists $self->{sockets}{$socket_id} or croak "unregistered socket";
+
     push @{ $self->{results} }, [ $exchange_id, $result ];
     $self->{num_pending}--;
 
+    log_exchange $exchange_id, "event %s", brief_event( $result );
+
     return;
+}
+
+sub delay {
+    my ( $self, $delay ) = @_;
+
+    my $exchange_id = $self->_new_timer_id;
+
+    my $timer = IO::Async::Timer::Countdown->new(
+        delay     => $delay,
+        on_expire => sub {
+            $self->add_result( $exchange_id, 'TIMEOUT' );
+        },
+    );
+
+    $self->add_notifier( $timer );
+    $timer->start;
+
+    return $exchange_id;
 }
 
 sub submit {
@@ -69,10 +97,12 @@ sub submit {
         $self->{sockets}{$socket_id}  = $socket;
     }
 
-    my $query_id = $socket->transmit( $self, $query );
+    my $exchange_id = $socket->request( $self, $query );
     $self->{num_pending}++;
 
-    return 65536 * $socket_id + $query_id;
+    log_exchange $exchange_id, "requested %s @%s", $query->string, $dest->string;
+
+    return $exchange_id;
 }
 
 sub step {
@@ -92,7 +122,8 @@ sub next_result {
         my ( $exchange_id, $result ) = @{ shift @{ $self->{results} } };
 
         my $socket_id = $exchange_id >> 16;
-        my $socket    = $self->{sockets}{$socket_id};
+        my $socket    = $self->{sockets}{$socket_id}    #
+          // croak "unregistered socket";
 
         if ( !$socket->is_healthy ) {
             delete $self->{socket_ids}{ $socket->dest_id };
@@ -100,7 +131,10 @@ sub next_result {
             if ( !$socket->is_waiting ) {
                 delete $self->{servers}{$socket_id};
                 delete $self->{sockets}{$socket_id};
-                $self->{loop}->remove( $socket->socket );
+
+                if ( defined $socket->socket ) {
+                    $self->remove_notifier( $socket->socket );
+                }
             }
         }
 
@@ -114,6 +148,27 @@ sub new_socket_id {
     my ( $self ) = @_;
 
     return ++$self->{last_socket_id};
+}
+
+sub _new_timer_id {
+    my ( $self ) = @_;
+
+    my $timer_id =
+        $self->{last_timer_id} % 65536 < 65535
+      ? $self->{last_timer_id} + 1
+      : $self->new_socket_id << 16;
+
+    $self->{last_timer_id} = $timer_id;
+
+    return $timer_id;
+}
+
+sub fail_exchange {
+    my ( $self, $exchange_id, $syscall, $error ) = @_;
+
+    push @{ $self->{results} }, [ $exchange_id, $syscall, $error ];
+
+    return;
 }
 
 1;
