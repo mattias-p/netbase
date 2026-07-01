@@ -126,7 +126,7 @@ our $MAX_TASKS = 32768;    # Must be strictly smaller than $QUERY_ID_UBOUND
 
 =head1 CONSTRUCTORS
 
-=head2 new( $reactor, $dest, $socket_id )
+=head2 new( $dispatcher, $dest, $socket_id )
 
 Constructs a new instance and starts connecting to a server.
 
@@ -134,7 +134,7 @@ Arguments:
 
 =over 4
 
-=item C<$reactor> - a L<My::Reactor>. Drives the processing.
+=item C<$dispatcher> - a L<My::Dispatcher>. Drives the processing.
 
 =item C<$dest> - a L<My::Destination>. The server to connect to.
 
@@ -145,7 +145,7 @@ Arguments:
 =cut
 
 sub new {
-    my ( $class, $reactor, $dest, $socket_id ) = @_;
+    my ( $class, $dispatcher, $dest, $socket_id ) = @_;
 
     my $self = {
         is_accepting  => 1,
@@ -158,7 +158,7 @@ sub new {
         stream        => undef,
         dest_id       => $dest->string,
         socket_id     => $socket_id,
-        reactor       => $reactor,
+        dispatcher    => $dispatcher,
     };
 
     bless $self, $class;
@@ -170,7 +170,7 @@ sub new {
         }
     );
 
-    $reactor->{loop}->connect(
+    $dispatcher->{loop}->connect(
         addr => {
             family   => 'inet',
             socktype => 'stream',
@@ -241,7 +241,7 @@ sub new {
                 },
             );
 
-            $reactor->add_notifier( $self->{stream} );
+            $dispatcher->add_notifier( $self->{stream} );
 
             while ( my $entry = shift @{ $self->{pending} } ) {
                 my ( $query_id, $query ) = @{$entry};
@@ -364,7 +364,7 @@ sub close_socket {
     }
 
     if ( defined $self->{stream} ) {
-        $self->{reactor}->remove_notifier( $self->{stream} );
+        $self->{dispatcher}->remove_notifier( $self->{stream} );
         $self->{stream}->close_now;
         $self->{stream} = undef;
     }
@@ -396,7 +396,7 @@ sub _emit_event {
     # Mark as reported, and protect against reuse
     $self->{queries}{$query_id} = undef;
 
-    $self->{reactor}->add_result( $self->_get_task_id( $query_id ), $event );
+    $self->{dispatcher}->add_result( $self->_get_task_id( $query_id ), $event );
 
     return;
 }
@@ -447,7 +447,7 @@ sub _start_timer {
         on_expire => $on_expire,
     );
 
-    $self->{reactor}->add_notifier( $timer );
+    $self->{dispatcher}->add_notifier( $timer );
     $timer->start;
 
     return $timer;
@@ -458,7 +458,7 @@ sub _cancel_timer {
 
     if ( defined $timer ) {
         $timer->stop;
-        $self->{reactor}->remove_notifier( $timer );
+        $self->{dispatcher}->remove_notifier( $timer );
     }
 
     return;

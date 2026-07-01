@@ -5,12 +5,12 @@ use warnings;
 use Scalar::Util qw( blessed isdual );
 use My::Destination;
 use My::Query;
-use My::Reactor;
+use My::Dispatcher;
 use My::Resubmit;
 use My::Util qw( log_exchange );
 
 my $reactor;
-$reactor = My::Reactor->new();
+$reactor = My::Dispatcher->new();
 $reactor = My::Resubmit->new( $reactor );
 
 do {

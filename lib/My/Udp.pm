@@ -157,7 +157,7 @@ our $RESPONSE_TIMEOUT_SECONDS = 15;
 
 =head1 CONSTRUCTORS
 
-=head2 new( $reactor, $dest, $socket_id )
+=head2 new( $dispatcher, $dest, $socket_id )
 
 Constructs a new instance and opens a connected UDP socket.
 
@@ -165,7 +165,7 @@ Arguments:
 
 =over 4
 
-=item C<$reactor> - a L<My::Reactor>. Drives the processing.
+=item C<$dispatcher> - a L<My::Dispatcher>. Drives the processing.
 
 =item C<$dest> - a L<My::Destination>. The server to connect to.
 
@@ -176,7 +176,7 @@ Arguments:
 =cut
 
 sub new {
-    my ( $class, $reactor, $dest, $socket_id ) = @_;
+    my ( $class, $dispatcher, $dest, $socket_id ) = @_;
 
     my $handle = IO::Socket::INET->new(
         PeerAddr => $dest->addr,
@@ -193,9 +193,9 @@ sub new {
     my $obj;
 
     $obj = {
-        socket_id => $socket_id,
-        dest_id   => $dest->string,
-        reactor   => $reactor,
+        socket_id  => $socket_id,
+        dest_id    => $dest->string,
+        dispatcher => $dispatcher,
 
         is_accepting => 1,
         is_healthy   => 1,
@@ -227,10 +227,10 @@ sub new {
                     delete $obj->{query_ids}{$timer_id};
 
                     $timer->stop;
-                    $reactor->remove_notifier( $timer );
+                    $dispatcher->remove_notifier( $timer );
 
                     my $exchange_id = get_task_id( $obj->{socket_id}, $reply->id );
-                    $reactor->add_result( $exchange_id, $reply );
+                    $dispatcher->add_result( $exchange_id, $reply );
                 }
             },
 
@@ -261,7 +261,7 @@ sub new {
         ),
     };
 
-    $reactor->add_notifier( $obj->{socket} );
+    $dispatcher->add_notifier( $obj->{socket} );
 
     return bless $obj, $class;
 }
@@ -311,10 +311,10 @@ sub request {
             $self->{queries}{$query_id} = undef;
             delete $self->{timers}{$query_id};
 
-            $self->{reactor}->remove_notifier( $timer );
+            $self->{dispatcher}->remove_notifier( $timer );
 
             my $exchange_id = get_task_id( $self->{socket_id}, $query_id );
-            $self->{reactor}->add_result( $exchange_id, [ 'expire', 'TIMEOUT' ] );
+            $self->{dispatcher}->add_result( $exchange_id, [ 'expire', 'TIMEOUT' ] );
         },
     );
 
@@ -324,7 +324,7 @@ sub request {
     $self->{timers}{$query_id}    = $timer;
     $self->{query_ids}{$timer_id} = $query_id;
 
-    $self->{reactor}->add_notifier( $timer );
+    $self->{dispatcher}->add_notifier( $timer );
     $timer->start;
     $self->{socket}->send( $wire );
 
@@ -406,7 +406,7 @@ sub close_socket {
     }
 
     if ( defined $self->{socket} ) {
-        $self->{reactor}->remove_notifier( $self->{socket} );
+        $self->{dispatcher}->remove_notifier( $self->{socket} );
         $self->{socket}->close_now;
         $self->{socket} = undef;
     }
@@ -444,11 +444,11 @@ sub _cancel {
     my ( $self, $query_id, $syscall, $errno ) = @_;
 
     my $exchange_id = get_task_id( $self->{socket_id}, $query_id );
-    $self->{reactor}->add_result( $exchange_id, [ $syscall, $errno ] );
+    $self->{dispatcher}->add_result( $exchange_id, [ $syscall, $errno ] );
     my $timer = $self->{timers}{$query_id};
 
     $timer->stop;
-    $self->{reactor}->remove_notifier( $timer );
+    $self->{dispatcher}->remove_notifier( $timer );
 
     return;
 }

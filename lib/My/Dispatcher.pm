@@ -1,4 +1,4 @@
-package My::Reactor;
+package My::Dispatcher;
 use v5.26;
 use warnings;
 
