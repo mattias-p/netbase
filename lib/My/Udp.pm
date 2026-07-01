@@ -5,7 +5,6 @@ use warnings;
 use Carp  qw( croak );
 use Errno qw(
   ECONNREFUSED
-  ECONNABORTED
   EHOSTUNREACH
   ENETUNREACH
   EHOSTDOWN
@@ -37,7 +36,7 @@ My::Udp - A class for connected UDP sockets.
 Upon construction, a L<My::Udp> instance immediately opens a UDP socket connected to its server.
 
 A L<My::Udp> instance starts accepting requests immediately upon construction. An instance
-stops accepting requests if an error occurs, or when it has accepted a maximum number of
+stops accepting requests if an I/O error occurs, or when it has accepted a maximum number of
 requests. Once it has stopped accepting requests, it will never accept a request again.
 
 =head2 Task lifecycle
@@ -122,7 +121,7 @@ Steps:
 
 =item Mark the L<My::Udp> instance as not accepting requests.
 
-=item Mark the L<My::Udp> instance as unhealhty.
+=item Mark the L<My::Udp> instance as unhealthy.
 
 =back
 
@@ -155,6 +154,26 @@ The maximum time allowed between sending of a request and the reception of its r
 =cut
 
 our $RESPONSE_TIMEOUT_SECONDS = 15;
+
+=head1 CONSTRUCTORS
+
+=head2 new( $reactor, $dest, $socket_id )
+
+Constructs a new instance and opens a connected UDP socket.
+
+Arguments:
+
+=over 4
+
+=item C<$reactor> - a L<My::Reactor>. Drives the processing.
+
+=item C<$dest> - a L<My::Destination>. The server to connect to.
+
+=item C<$socket_id> - an unsigned integer. The socket id to tag all issued task ids with.
+
+=back
+
+=cut
 
 sub new {
     my ( $class, $reactor, $dest, $socket_id ) = @_;
@@ -219,10 +238,10 @@ sub new {
                 my ( $self, $errno ) = @_;
 
                 if ( is_udp_path_error( $errno ) ) {
-                    $self->_retire;
+                    $obj->_retire;
                 }
                 else {
-                    $self->_invalidate( 'recv', $errno );
+                    $obj->_invalidate( 'recv', $errno );
                 }
             },
 
@@ -233,10 +252,10 @@ sub new {
                     croak "unreachable: request() is responsible for rejecting queries that don't fit";
                 }
                 elsif ( is_udp_path_error( $errno ) ) {
-                    $self->_retire;
+                    $obj->_retire;
                 }
                 else {
-                    $self->_invalidate( 'send', $errno );
+                    $obj->_invalidate( 'send', $errno );
                 }
             },
         ),
@@ -246,6 +265,23 @@ sub new {
 
     return bless $obj, $class;
 }
+
+=head2 $obj->request( $query )
+
+Request a DNS exchange.
+
+Arguments:
+
+=over 4
+
+=item $query - a L<My::Query>. The query to send.
+
+=back
+
+Returns a task id for the DNS exchange, or C<undef> if the instance is not accepting
+requests.
+
+=cut
 
 sub request {
     my ( $self, $query ) = @_;
@@ -301,11 +337,13 @@ sub request {
     return $exchange_id;
 }
 
-sub is_waiting {
-    my ( $self ) = @_;
+=head2 is_healthy
 
-    return %{ $self->{queries} } > 0;
-}
+Check whether the instance is healthy.
+
+An unhealthy instance will never emit an event again.
+
+=cut
 
 sub is_healthy {
     my ( $self ) = @_;
@@ -313,11 +351,38 @@ sub is_healthy {
     return $self->{is_healthy};
 }
 
+=head2 is_waiting
+
+Check whether the instance is waiting.
+
+An instance is waiting when it has one or more outstanding tasks for which the query has
+been sent.
+
+=cut
+
+sub is_waiting {
+    my ( $self ) = @_;
+
+    return %{ $self->{timers} } > 0;
+}
+
+=head2 dest_id
+
+Get a string representation of the server address.
+
+=cut
+
 sub dest_id {
     my ( $self ) = @_;
 
     return $self->{dest_id};
 }
+
+=head2 socket
+
+Return the underlying L<IO::Async::Socket>, or C<undef> if the connection is not open.
+
+=cut
 
 sub socket {
     my ( $self ) = @_;
@@ -325,12 +390,24 @@ sub socket {
     return $self->{socket};
 }
 
+=head2 close_socket
+
+Closes the underlying socket.
+
+Dies if called while there are outstanding tasks.
+
+=cut
+
 sub close_socket {
     my ( $self ) = @_;
 
+    if ( %{ $self->{timers} } || @{ $self->{pending} } ) {
+        croak "close_socket must not be called while there are outstanding tasks";
+    }
+
     if ( defined $self->{socket} ) {
-        $self->{socket}->close;
         $self->{reactor}->remove_notifier( $self->{socket} );
+        $self->{socket}->close_now;
         $self->{socket} = undef;
     }
 
@@ -387,12 +464,6 @@ sub is_udp_path_error {
       || $errno eq ENETDOWN
       || $errno eq EACCES    # could also be caused by local policy violation
       || $errno eq EPERM;    # could also be caused by local policy violation
-}
-
-sub is_message_error {
-    my ( $errno ) = @_;
-
-    return $errno eq EMSGSIZE;
 }
 
 1;

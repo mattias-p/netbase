@@ -348,6 +348,30 @@ sub socket {
     return $self->{stream};
 }
 
+=head2 close_socket
+
+Closes the underlying socket.
+
+Dies if called while there are outstanding tasks.
+
+=cut
+
+sub close_socket {
+    my ( $self ) = @_;
+
+    if ( %{ $self->{timers} } || @{ $self->{pending} } ) {
+        croak "close_socket must not be called while there are outstanding tasks";
+    }
+
+    if ( defined $self->{stream} ) {
+        $self->{reactor}->remove_notifier( $self->{stream} );
+        $self->{stream}->close_now;
+        $self->{stream} = undef;
+    }
+
+    return;
+}
+
 sub _new_query_id {
     my ( $self ) = @_;
 
@@ -484,18 +508,6 @@ sub _invalidate_stream {
 
     $self->{is_connected} = 0;
     $self->{is_healthy}   = 0;
-
-    return;
-}
-
-sub close_socket {
-    my ( $self ) = @_;
-
-    if ( defined $self->{stream} ) {
-        $self->{stream}->close;
-        $self->{reactor}->remove_notifier( $self->{stream} );
-        $self->{stream} = undef;
-    }
 
     return;
 }
