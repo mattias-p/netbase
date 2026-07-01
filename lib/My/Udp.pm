@@ -2,17 +2,159 @@ package My::Udp;
 use v5.26;
 use warnings;
 
-use My::Query;
-use My::Util qw( get_task_id );
+use Carp  qw( croak );
+use Errno qw(
+  ECONNREFUSED
+  ECONNABORTED
+  EHOSTUNREACH
+  ENETUNREACH
+  EHOSTDOWN
+  ENETDOWN
+  EACCES
+  EPERM
+  EMSGSIZE
+);
 use IO::Async::Socket;
 use IO::Async::Timer::Countdown;
 use IO::Socket::INET;
+use My::Query;
+use My::Util qw( get_task_id );
+use Readonly;
 use Scalar::Util qw( refaddr );
 use Socket       qw( SOCK_DGRAM );
-
 use Zonemaster::LDNS::Packet;
 
+Readonly my $QUERY_ID_UBOUND => 65536;
+
+=head1 NAME
+
+My::Udp - A class for connected UDP sockets.
+
+=head1 DESCRIPTION
+
+=head2 Instance lifecycle
+
+Upon construction, a L<My::Udp> instance immediately opens a UDP socket connected to its server.
+
+A L<My::Udp> instance starts accepting requests immediately upon construction. An instance
+stops accepting requests if an error occurs, or when it has accepted a maximum number of
+requests. Once it has stopped accepting requests, it will never accept a request again.
+
+=head2 Task lifecycle
+
+A task is created when a L<My::Udp> instance accepts (returns a task id for) a request (a
+method call) to send a query (a DNS message).
+
+Once a request is accepted, the query is sent immediately.
+
+Once the query is sent, a deadline is set for the arrival of the response. If the deadline
+is reached before the response, that is considered an error.
+
+A task is terminated when a response is received for it, or when an error occurs that
+affects it.
+
+=head2 Events
+
+Every event is associated with a task. The event signals the termination of the task.
+
+An event is either a response event or an error event.
+
+=head2 Errors
+
+This module employs the following error handling strategies.
+
+=over 4
+
+=item Path-level strategy
+
+This strategy is applicable for the following errnos from send/recv:
+
+=over 4
+
+=item ECONNREFUSED
+
+=item EHOSTUNREACH
+
+=item ENETUNREACH
+
+=item EHOSTDOWN
+
+=item ENETDOWN
+
+=item EACCES
+
+=item EPERM
+
+=back
+
+N.b., including EACCES and EPERM here means we'll get some false positives related to
+local policy. The alternative would be excluding them and getting false negatives.
+
+Steps:
+
+=over 4
+
+=item Mark the L<My::Udp> instance as not accepting requests.
+
+=back
+
+=item Query-level strategy
+
+This strategy is applicable for response timeouts.
+
+Steps:
+
+=over 4
+
+=item Terminate the task with an event representing timeout.
+
+=back
+
+=item Socket-level strategy
+
+This strategy is applicable for any error that is neither path-level nor query-level.
+
+Steps:
+
+=over 4
+
+=item Terminate each outstanding tasks with an event representing the error.
+
+=item Mark the L<My::Udp> instance as not accepting requests.
+
+=item Mark the L<My::Udp> instance as unhealhty.
+
+=back
+
+=back
+
+=head1 GLOBAL VARIABLES
+
+=head2 $DNS_PORT
+
+The port number DNS servers listen on.
+
+=cut
+
 our $DNS_PORT = 53;
+
+=head2 $MAX_TASKS
+
+Maximum number of requests to be accepted over the lifetime of a single instance.
+
+Must be strictly less than $QUERY_ID_UBOUND.
+
+=cut
+
+our $MAX_TASKS = 32768;    # Must be strictly smaller than $QUERY_ID_UBOUND
+
+=head2 $RESPONSE_TIMEOUT_SECONDS
+
+The maximum time allowed between sending of a request and the reception of its response.
+
+=cut
+
+our $RESPONSE_TIMEOUT_SECONDS = 15;
 
 sub new {
     my ( $class, $reactor, $dest, $socket_id ) = @_;
@@ -26,7 +168,7 @@ sub new {
 
     if ( !defined $handle ) {
         my $addr = $dest->addr;
-        die "Could not create UDP socket to $addr:$DNS_PORT: $!";
+        die sprintf( "Could not create UDP socket to %s port %d: %s", $dest->string, $DNS_PORT, $! );
     }
 
     my $obj;
@@ -34,11 +176,13 @@ sub new {
     $obj = {
         socket_id => $socket_id,
         dest_id   => $dest->string,
+        reactor   => $reactor,
 
-        healthy   => 1,
-        queries   => {},    # query_id => query
-        timers    => {},    # query_id => timer
-        query_ids => {},    # timer_id => query_id
+        is_accepting => 1,
+        is_healthy   => 1,
+        queries      => {},    # query_id => query
+        timers       => {},    # query_id => timer
+        query_ids    => {},    # timer_id => query_id
 
         socket => IO::Async::Socket->new(
             handle    => $handle,
@@ -60,7 +204,7 @@ sub new {
                 if ( defined $query && $query->matches_question( $reply ) ) {
                     my $timer    = delete $obj->{timers}{$query_id};
                     my $timer_id = refaddr $timer ;
-                    delete $obj->{queries}{$query_id};
+                    $obj->{queries}{$query_id} = undef;
                     delete $obj->{query_ids}{$timer_id};
 
                     $timer->stop;
@@ -74,37 +218,26 @@ sub new {
             on_recv_error => sub {
                 my ( $self, $errno ) = @_;
 
-                for my $query_id ( keys %{ $obj->{timers} } ) {
-                    my $exchange_id = get_task_id( $obj->{socket_id}, $query_id );
-                    $reactor->add_result( $exchange_id, [ 'recv', $errno ] );
-                    my $timer = $obj->{timers}{$query_id};
-
-                    $timer->stop;
-                    $reactor->remove_notifier( $timer );
+                if ( is_udp_path_error( $errno ) ) {
+                    $self->_retire;
                 }
-
-                $obj->{healthy}   = 0;
-                $obj->{queries}   = {};
-                $obj->{query_ids} = {};
-                $obj->{timers}    = {};
+                else {
+                    $self->_invalidate( 'recv', $errno );
+                }
             },
 
             on_send_error => sub {
                 my ( $self, $errno ) = @_;
 
-                for my $query_id ( keys %{ $obj->{timers} } ) {
-                    my $exchange_id = get_task_id( $obj->{socket_id}, $query_id );
-                    $reactor->add_result( $exchange_id, [ 'send', $errno ] );
-                    my $timer = $obj->{timers}{$query_id};
-
-                    $timer->stop;
-                    $reactor->remove_notifier( $timer );
+                if ( $errno == EMSGSIZE ) {
+                    croak "unreachable: request() is responsible for rejecting queries that don't fit";
                 }
-
-                $obj->{healthy}   = 0;
-                $obj->{queries}   = {};
-                $obj->{query_ids} = {};
-                $obj->{timers}    = {};
+                elsif ( is_udp_path_error( $errno ) ) {
+                    $self->_retire;
+                }
+                else {
+                    $self->_invalidate( 'send', $errno );
+                }
             },
         ),
     };
@@ -114,50 +247,40 @@ sub new {
     return bless $obj, $class;
 }
 
-sub socket {
-    my ( $self ) = @_;
-
-    $self->{socket};
-}
-
-sub is_healthy {
-    my ( $self ) = @_;
-
-    $self->{healthy};
-}
-
-sub dest_id {
-    my ( $self ) = @_;
-
-    $self->{dest_id};
-}
-
 sub request {
-    my ( $self, $reactor, $query ) = @_;
+    my ( $self, $query ) = @_;
+
+    if ( !$self->{is_accepting} ) {
+        return;
+    }
+
+    my $query_id = int rand $QUERY_ID_UBOUND;
+    for ( 0 .. $QUERY_ID_UBOUND ) {
+        last if !exists $self->{queries}{$query_id};
+        $query_id = ( $query_id + 1 ) % $QUERY_ID_UBOUND;
+    }
+
+    my $wire = $query->to_wire( $query_id );
+
+    # TODO: assert that $wire won't cause EMSGSIZE
 
     my $timer = IO::Async::Timer::Countdown->new(
-        delay => 5,
+        delay => $RESPONSE_TIMEOUT_SECONDS,
 
         on_expire => sub {
             my ( $timer ) = @_;
 
             my $timer_id = refaddr( $timer );
             my $query_id = delete $self->{query_ids}{$timer_id};
-            delete $self->{queries}{$query_id};
+            $self->{queries}{$query_id} = undef;
             delete $self->{timers}{$query_id};
 
-            $reactor->remove_notifier( $timer );
+            $self->{reactor}->remove_notifier( $timer );
 
             my $exchange_id = get_task_id( $self->{socket_id}, $query_id );
-            $reactor->add_result( $exchange_id, [ 'expire', 'TIMEOUT' ] );
+            $self->{reactor}->add_result( $exchange_id, [ 'expire', 'TIMEOUT' ] );
         },
     );
-
-    my $query_id = int rand 65536;
-    for ( 0 .. 65536 ) {
-        last if !exists $self->{queries}{$query_id};
-        $query_id = ( $query_id + 1 ) % 65536;
-    }
 
     my $timer_id = refaddr $timer;
 
@@ -165,11 +288,15 @@ sub request {
     $self->{timers}{$query_id}    = $timer;
     $self->{query_ids}{$timer_id} = $query_id;
 
-    $reactor->add_notifier( $timer );
+    $self->{reactor}->add_notifier( $timer );
     $timer->start;
-    $self->{socket}->send( $query->to_wire( $query_id ) );
+    $self->{socket}->send( $wire );
 
     my $exchange_id = get_task_id( $self->{socket_id}, $query_id );
+
+    if ( scalar keys %{ $self->{queries} } >= $MAX_TASKS ) {
+        $self->{is_accepting} = 0;
+    }
 
     return $exchange_id;
 }
@@ -177,7 +304,95 @@ sub request {
 sub is_waiting {
     my ( $self ) = @_;
 
-    return %{ $self->{queries} };
+    return %{ $self->{queries} } > 0;
+}
+
+sub is_healthy {
+    my ( $self ) = @_;
+
+    return $self->{is_healthy};
+}
+
+sub dest_id {
+    my ( $self ) = @_;
+
+    return $self->{dest_id};
+}
+
+sub socket {
+    my ( $self ) = @_;
+
+    return $self->{socket};
+}
+
+sub close_socket {
+    my ( $self ) = @_;
+
+    if ( defined $self->{socket} ) {
+        $self->{socket}->close;
+        $self->{reactor}->remove_notifier( $self->{socket} );
+        $self->{socket} = undef;
+    }
+
+    return;
+}
+
+sub _retire {
+    my ( $self ) = @_;
+
+    $self->{is_accepting} = 0;
+
+    return;
+}
+
+sub _invalidate {
+    my ( $self, $syscall, $errno ) = @_;
+
+    for my $query_id ( keys %{ $self->{timers} } ) {
+        $self->_cancel( $query_id, $syscall, $errno );
+    }
+
+    $self->{is_healthy}   = 0;
+    $self->{is_accepting} = 0;
+    %{ $self->{queries} }   = ();
+    %{ $self->{query_ids} } = ();
+    %{ $self->{timers} }    = ();
+
+    $self->close_socket;
+
+    return;
+}
+
+sub _cancel {
+    my ( $self, $query_id, $syscall, $errno ) = @_;
+
+    my $exchange_id = get_task_id( $self->{socket_id}, $query_id );
+    $self->{reactor}->add_result( $exchange_id, [ $syscall, $errno ] );
+    my $timer = $self->{timers}{$query_id};
+
+    $timer->stop;
+    $self->{reactor}->remove_notifier( $timer );
+
+    return;
+}
+
+sub is_udp_path_error {
+    my ( $errno ) = @_;
+
+    return
+         $errno eq ECONNREFUSED
+      || $errno eq EHOSTUNREACH
+      || $errno eq ENETUNREACH
+      || $errno eq EHOSTDOWN
+      || $errno eq ENETDOWN
+      || $errno eq EACCES    # could also be caused by local policy violation
+      || $errno eq EPERM;    # could also be caused by local policy violation
+}
+
+sub is_message_error {
+    my ( $errno ) = @_;
+
+    return $errno eq EMSGSIZE;
 }
 
 1;

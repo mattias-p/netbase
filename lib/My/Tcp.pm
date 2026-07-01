@@ -22,21 +22,20 @@ My::Tcp - A class for async TCP connections.
 Upon construction, a L<My::Tcp> instance immediately starts connecting to its server. The
 constructor does not wait for the connection to complete before returning.
 
-A L<My::Tcp> instance starts accepting requests immediately upon construction. An instance
-stops accepting requests if an I/O error or timeout occurs, or when it has accepted a
-maximum number of requests. Once it has stopped accepting requests, it will never accept a
-request again.
+A deadline is also set for the establishment of the connection. If the deadline is reached
+before the connection is established, that is considered an error.
 
-Upon a I<severe> I/O error, the instance is also marked as unhealthy. At this point it
-terminates all its remaining tasks.
+A L<My::Tcp> instance starts accepting requests immediately upon construction. An instance
+stops accepting requests if an error occurs, or when it has accepted a maximum number of
+requests. Once it has stopped accepting requests, it will never accept a request again.
 
 =head2 Task lifecycle
 
 A task is created when a L<My::Tcp> instance accepts (returns a task id for) a request (a
 method call) to send a query (a DNS message).
 
-Once the L<My::Tcp> instance has established its connection, the query is sent
-immediately.
+Once a request is accepted, and the L<My::Tcp> instance has established its connection,
+the query is sent immediately.
 
 Once the query is sent, a deadline is set for the arrival of the response. If the deadline
 is reached before the response, that is considered an error.
@@ -50,22 +49,80 @@ Every event is associated with a task. The event signals the termination of the 
 
 An event is either a response event or an error event.
 
+=head2 Errors
+
+This module employs the following error handling strategies.
+
+=over 4
+
+=item Query-level strategy
+
+This strategy is applicable for write I/O errors and response timeouts.
+
+Steps:
+
+=over 4
+
+=item Terminate the relevant task with an event representing the error.
+
+=item Mark the L<My::Tcp> instance as not accepting requests.
+
+=back
+
+=item Connection-level strategy
+
+This strategy is applicable for connection errors, timeout errors, read errors, and at end
+of file.
+
+Steps:
+
+=over 4
+
+=item Terminate each outstanding tasks with an event representing the error.
+
+=item Mark the L<My::Tcp> instance as not accepting requests.
+
+=item Mark the L<My::Tcp> instance as unhealthy.
+
+=back
+
+=back
+
 =head1 GLOBAL VARIABLES
+
+=head2 $DNS_PORT
+
+The port number DNS servers listen on.
 
 =cut
 
-our $DNS_PORT              = 53;
-our $QUERY_TIMEOUT_SECONDS = 15;
+our $DNS_PORT = 53;
 
-=head2 $MAX_QUERIES
+=head2 $CONNECT_TIMEOUT_SECONDS
 
-Maximum number of queries to be handled by a single connection.
+The maximum time allowed to establish the connection to the server.
+
+=cut
+
+our $CONNECT_TIMEOUT_SECONDS = 15;
+
+=head2 $RESPONSE_TIMEOUT_SECONDS
+
+The maximum time allowed between sending of a request and the reception of its response.
+
+=cut
+
+our $RESPONSE_TIMEOUT_SECONDS = 15;
+
+=head2 $MAX_TASKS
+
+Maximum number of requests to be accepted over the lifetime of a single instance.
 
 Must be strictly less than $QUERY_ID_UBOUND.
 
 =cut
 
-our $MAX_QUERIES = 32768;    # Must be strictly smaller than $QUERY_ID_UBOUND
+our $MAX_TASKS = 32768;    # Must be strictly smaller than $QUERY_ID_UBOUND
 
 =head1 CONSTRUCTORS
 
@@ -101,15 +158,16 @@ sub new {
         stream        => undef,
         dest_id       => $dest->string,
         socket_id     => $socket_id,
+        reactor       => $reactor,
     };
 
     bless $self, $class;
 
     $self->{connect_timer} = $self->_start_timer(
-        $reactor,
+        $CONNECT_TIMEOUT_SECONDS,
         sub {
-            $self->_invalidate_stream( $reactor, 'expire', 'TIMEOUT' );
-        },
+            $self->_invalidate_stream( 'expire', 'TIMEOUT' );
+        }
     );
 
     $reactor->{loop}->connect(
@@ -124,7 +182,7 @@ sub new {
             my $syscall = shift;
             my $errno   = pop;
 
-            $self->_invalidate_stream( $reactor, $syscall, $errno );
+            $self->_invalidate_stream( $syscall, $errno );
         },
 
         on_connected => sub {
@@ -136,7 +194,7 @@ sub new {
                 return;
             }
 
-            $self->_cancel_timer( $reactor, $self->{connect_timer} );
+            $self->_cancel_timer( $self->{connect_timer} );
             $self->{connect_timer} = undef;
             $self->{is_connected}  = 1;
 
@@ -146,11 +204,11 @@ sub new {
                 on_read_error => sub {
                     my ( $stream, $errno ) = @_;
 
-                    $self->_invalidate_stream( $reactor, 'read', $errno );
+                    $self->_invalidate_stream( 'read', $errno );
                 },
 
                 on_read_eof => sub {
-                    $self->_invalidate_stream( $reactor, 'read', 'EOF' );
+                    $self->_invalidate_stream( 'read', 'EOF' );
                 },
 
                 on_read => sub {
@@ -176,8 +234,8 @@ sub new {
                         return 1;
                     }
 
-                    $self->_cancel_timer( $reactor, delete $self->{timers}{ $reply->id } );
-                    $self->_report_exchange( $reactor, $reply->id, $reply );
+                    $self->_cancel_timer( delete $self->{timers}{ $reply->id } );
+                    $self->_emit_event( $reply->id, $reply );
 
                     return 1;
                 },
@@ -188,7 +246,7 @@ sub new {
             while ( my $entry = shift @{ $self->{pending} } ) {
                 my ( $query_id, $query ) = @{$entry};
 
-                $self->_send_query( $reactor, $query_id, $query );
+                $self->_send_query( $query_id, $query );
             }
         },
     );
@@ -196,7 +254,7 @@ sub new {
     return $self;
 }
 
-=head2 $obj->request( $reactor, $query )
+=head2 $obj->request( $query )
 
 Request a DNS exchange.
 
@@ -214,23 +272,23 @@ requests.
 =cut
 
 sub request {
-    my ( $self, $reactor, $query ) = @_;
+    my ( $self, $query ) = @_;
 
-    if ( !$self->{is_accepting} || !$self->{is_healthy} ) {
+    if ( !$self->{is_accepting} ) {
         return undef;
     }
 
     my $query_id = $self->_new_query_id;
 
     if ( $self->{is_connected} ) {
-        $self->_send_query( $reactor, $query_id, $query );
+        $self->_send_query( $query_id, $query );
     }
     else {
         push @{ $self->{pending} }, [ $query_id, $query ];
     }
 
     $self->{queries}{$query_id} = $query;
-    if ( scalar keys %{ $self->{queries} } >= $MAX_QUERIES ) {
+    if ( scalar keys %{ $self->{queries} } >= $MAX_TASKS ) {
         $self->{is_accepting} = 0;
     }
 
@@ -239,7 +297,7 @@ sub request {
 
 =head2 is_healthy
 
-Check wheter the instance is healthy.
+Check whether the instance is healthy.
 
 An unhealthy instance will never emit an event again.
 
@@ -305,32 +363,32 @@ sub _new_query_id {
           if !exists $self->{queries}{$query_id};
     }
 
-    croak 'invariant violation: $MAX_QUERIES < $QUERY_ID_UBOUND';
+    croak 'invariant violation: $MAX_TASKS < $QUERY_ID_UBOUND';
 }
 
-sub _report_exchange {
-    my ( $self, $reactor, $query_id, $event ) = @_;
+sub _emit_event {
+    my ( $self, $query_id, $event ) = @_;
 
     # Mark as reported, and protect against reuse
     $self->{queries}{$query_id} = undef;
 
-    $reactor->add_result( $self->_get_task_id( $query_id ), $event );
+    $self->{reactor}->add_result( $self->_get_task_id( $query_id ), $event );
 
     return;
 }
 
 sub _send_query {
-    my ( $self, $reactor, $query_id, $query ) = @_;
+    my ( $self, $query_id, $query ) = @_;
 
     my $wire  = $query->to_wire( $query_id );
     my $frame = pack( 'n', length $wire ) . $wire;
 
     $self->{timers}{$query_id} = $self->_start_timer(
-        $reactor,
+        $RESPONSE_TIMEOUT_SECONDS,
         sub {
-            $self->_cancel_timer( $reactor, delete $self->{timers}{$query_id} );
-            $self->_report_exchange( $reactor, $query_id, [ 'expire', 'TIMEOUT' ] );
-            $self->_retire_stream( $reactor );
+            $self->_cancel_timer( delete $self->{timers}{$query_id} );
+            $self->_emit_event( $query_id, [ 'expire', 'TIMEOUT' ] );
+            $self->_retire_stream;
         }
     );
 
@@ -340,9 +398,9 @@ sub _send_query {
         on_error => sub {
             my ( $stream, $errno ) = @_;
 
-            $self->_cancel_timer( $reactor, delete $self->{timers}{$query_id} );
-            $self->_report_exchange( $reactor, $query_id, [ 'write', $errno ] );
-            $self->_retire_stream( $reactor );
+            $self->_cancel_timer( delete $self->{timers}{$query_id} );
+            $self->_emit_event( $query_id, [ 'write', $errno ] );
+            $self->_retire_stream;
         },
     );
 
@@ -358,36 +416,35 @@ sub _get_task_id {
 }
 
 sub _start_timer {
-    my ( $self, $reactor, $on_expire ) = @_;
+    my ( $self, $delay, $on_expire ) = @_;
 
     my $timer = IO::Async::Timer::Countdown->new(
-        delay => $QUERY_TIMEOUT_SECONDS,
-
+        delay     => $delay,
         on_expire => $on_expire,
     );
 
-    $reactor->add_notifier( $timer );
+    $self->{reactor}->add_notifier( $timer );
     $timer->start;
 
     return $timer;
 }
 
 sub _cancel_timer {
-    my ( $self, $reactor, $timer ) = @_;
+    my ( $self, $timer ) = @_;
 
     if ( defined $timer ) {
         $timer->stop;
-        $reactor->remove_notifier( $timer );
+        $self->{reactor}->remove_notifier( $timer );
     }
 
     return;
 }
 
 sub _retire_stream {
-    my ( $self, $reactor ) = @_;
+    my ( $self ) = @_;
 
     if ( defined $self->{connect_timer} ) {
-        $self->_cancel_timer( $reactor, $self->{connect_timer} );
+        $self->_cancel_timer( $self->{connect_timer} );
         $self->{connect_timer} = undef;
     }
 
@@ -397,40 +454,48 @@ sub _retire_stream {
 }
 
 sub _invalidate_stream {
-    my ( $self, $reactor, $syscall, $error ) = @_;
+    my ( $self, $syscall, $error ) = @_;
 
     if ( !$self->{is_healthy} ) {
         return;
     }
 
-    $self->_retire_stream( $reactor );
+    $self->_retire_stream;
 
     for my $timer ( values %{ $self->{timers} } ) {
-        $self->_cancel_timer( $reactor, $timer );
+        $self->_cancel_timer( $timer );
     }
     %{ $self->{timers} } = ();
 
     while ( my $entry = shift @{ $self->{pending} } ) {
         my $query_id = $entry->[0];
-        $self->_report_exchange( $reactor, $query_id, [ $syscall, $error ] );
+        $self->_emit_event( $query_id, [ $syscall, $error ] );
     }
 
     for my $query_id ( sort { $a <=> $b } keys %{ $self->{queries} } ) {
         if ( defined $self->{queries}{$query_id} ) {
-            $self->_cancel_timer( $reactor, delete $self->{timers}{$query_id} );
-            $self->_report_exchange( $reactor, $query_id, [ $syscall, $error ] );
+            $self->_cancel_timer( delete $self->{timers}{$query_id} );
+            $self->_emit_event( $query_id, [ $syscall, $error ] );
         }
     }
     %{ $self->{queries} } = ();
 
-    if ( defined $self->{stream} ) {
-        $self->{stream}->close;
-        $reactor->remove_notifier( $self->{stream} );
-        $self->{stream} = undef;
-    }
+    $self->close_socket;
 
     $self->{is_connected} = 0;
     $self->{is_healthy}   = 0;
+
+    return;
+}
+
+sub close_socket {
+    my ( $self ) = @_;
+
+    if ( defined $self->{stream} ) {
+        $self->{stream}->close;
+        $self->{reactor}->remove_notifier( $self->{stream} );
+        $self->{stream} = undef;
+    }
 
     return;
 }

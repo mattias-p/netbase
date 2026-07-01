@@ -97,7 +97,10 @@ sub submit {
         $self->{sockets}{$socket_id}  = $socket;
     }
 
-    my $exchange_id = $socket->request( $self, $query );
+    my $exchange_id = $socket->request( $query );
+    if ( !defined $exchange_id ) {
+        croak "todo: handle the socket having stopped accepting requests";
+    }
     $self->{num_pending}++;
 
     log_exchange $exchange_id, "requested %s @%s", $query->string, $dest->string;
@@ -131,10 +134,7 @@ sub next_result {
             if ( !$socket->is_waiting ) {
                 delete $self->{servers}{$socket_id};
                 delete $self->{sockets}{$socket_id};
-
-                if ( defined $socket->socket ) {
-                    $self->remove_notifier( $socket->socket );
-                }
+                $socket->close_socket;
             }
         }
 
