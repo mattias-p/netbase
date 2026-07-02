@@ -1,4 +1,4 @@
-package My::Resubmit;
+package My::Retry;
 use v5.26;
 use warnings;
 
@@ -43,10 +43,10 @@ sub step {
     return $self->{inner}->step;
 }
 
-sub next_result {
+sub next_event {
     my ( $self ) = @_;
 
-    while ( my $result = $self->{inner}->next_result ) {
+    while ( my $result = $self->{inner}->next_event ) {
         if ( !defined $result ) {
             return;
         }
@@ -58,9 +58,9 @@ sub next_result {
                 my $query = $self->{queries}{$orig_id};
                 my $dest  = $self->{dests}{$orig_id};
 
-                my $new_exchange_id = $self->{inner}->submit( $dest, $query );
+                my $new_exchange_id = $self->{inner}->request( $dest, $query );
 
-                log_exchange $orig_id, "resubmitted as %08x", $new_exchange_id;
+                log_exchange $orig_id, "re-requested as %08x", $new_exchange_id;
 
                 delete $self->{exchanges}{$exchange_id};
                 $self->{exchanges}{$new_exchange_id} = $orig_id;
@@ -79,10 +79,10 @@ sub next_result {
     }
 }
 
-sub submit {
+sub request {
     my ( $self, $dest, $query ) = @_;
 
-    my $exchange_id = $self->{inner}->submit( $dest, $query );
+    my $exchange_id = $self->{inner}->request( $dest, $query );
 
     $self->{exchanges}{$exchange_id} = $exchange_id;
     $self->{queries}{$exchange_id}   = $query;

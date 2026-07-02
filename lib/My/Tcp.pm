@@ -9,7 +9,11 @@ use My::Util qw( get_task_id log_exchange );
 use Readonly;
 use Zonemaster::LDNS::Packet;
 
-Readonly my $QUERY_ID_UBOUND => 65536;
+Readonly my $QUERY_ID_UBOUND  => 65536;
+Readonly my $STATE_CONNECTING => 'connecting';
+Readonly my $STATE_OPEN       => 'open';
+Readonly my $STATE_DRAINING   => 'draining';
+Readonly my $STATE_CLOSED     => 'closed';
 
 =head1 NAME
 
@@ -148,12 +152,10 @@ sub new {
     my ( $class, $dispatcher, $dest, $socket_id ) = @_;
 
     my $self = {
-        is_accepting  => 1,
-        is_connected  => 0,
-        is_healthy    => 1,
+        state         => $STATE_CONNECTING,
         pending       => [],
-        queries       => {},
-        timers        => {},
+        queries       => {},                  # query_id => query | undef
+        timers        => {},                  # query_id => timer
         connect_timer => undef,
         stream        => undef,
         dest_id       => $dest->string,
@@ -166,7 +168,8 @@ sub new {
     $self->{connect_timer} = $self->_start_timer(
         $CONNECT_TIMEOUT_SECONDS,
         sub {
-            $self->_invalidate_stream( 'expire', 'TIMEOUT' );
+            $self->_fail_all_tasks( 'connect', 'TIMEOUT' );
+            $self->_enter_closed;
         }
     );
 
@@ -182,21 +185,17 @@ sub new {
             my $syscall = shift;
             my $errno   = pop;
 
-            $self->_invalidate_stream( $syscall, $errno );
+            $self->_fail_all_tasks( $syscall, $errno );
+            $self->_enter_closed;
         },
 
         on_connected => sub {
             my ( $handle ) = @_;
 
-            if ( !$self->{is_healthy} ) {
-                close $handle;
-
-                return;
-            }
+            $self->_enter_open;
 
             $self->_cancel_timer( $self->{connect_timer} );
             $self->{connect_timer} = undef;
-            $self->{is_connected}  = 1;
 
             $self->{stream} = IO::Async::Stream->new(
                 handle => $handle,
@@ -204,11 +203,13 @@ sub new {
                 on_read_error => sub {
                     my ( $stream, $errno ) = @_;
 
-                    $self->_invalidate_stream( 'read', $errno );
+                    $self->_fail_all_tasks( 'read', $errno );
+                    $self->_enter_closed;
                 },
 
                 on_read_eof => sub {
-                    $self->_invalidate_stream( 'read', 'EOF' );
+                    $self->_fail_all_tasks( 'read', 'EOF' );
+                    $self->_enter_closed;
                 },
 
                 on_read => sub {
@@ -234,8 +235,7 @@ sub new {
                         return 1;
                     }
 
-                    $self->_cancel_timer( delete $self->{timers}{ $reply->id } );
-                    $self->_emit_event( $reply->id, $reply );
+                    $self->_terminate_inflight( $reply->id, $reply );
 
                     return 1;
                 },
@@ -274,54 +274,131 @@ requests.
 sub request {
     my ( $self, $query ) = @_;
 
-    if ( !$self->{is_accepting} ) {
-        return undef;
+    my $query_id;
+
+    if ( $self->is_connecting ) {
+        $query_id = $self->_new_query_id;
+        push @{ $self->{pending} }, [ $query_id, $query ];
     }
-
-    my $query_id = $self->_new_query_id;
-
-    if ( $self->{is_connected} ) {
+    elsif ( $self->is_open ) {
+        $query_id = $self->_new_query_id;
         $self->_send_query( $query_id, $query );
     }
     else {
-        push @{ $self->{pending} }, [ $query_id, $query ];
+        return;
     }
 
     $self->{queries}{$query_id} = $query;
     if ( scalar keys %{ $self->{queries} } >= $MAX_TASKS ) {
-        $self->{is_accepting} = 0;
+        $self->_enter_draining;
     }
 
     return $self->_get_task_id( $query_id );
 }
 
-=head2 is_healthy
-
-Check whether the instance is healthy.
-
-An unhealthy instance will never emit an event again.
-
-=cut
-
-sub is_healthy {
+sub is_connecting {
     my ( $self ) = @_;
 
-    $self->{is_healthy};
+    return $self->{state} eq $STATE_CONNECTING;
 }
 
-=head2 is_waiting
-
-Check whether the instance is waiting.
-
-An instance is waiting when it has one or more outstanding tasks for which the query has
-been sent.
-
-=cut
-
-sub is_waiting {
+sub is_open {
     my ( $self ) = @_;
 
-    return %{ $self->{timers} } > 0;
+    return $self->{state} eq $STATE_OPEN;
+}
+
+sub is_draining {
+    my ( $self ) = @_;
+
+    return $self->{state} eq $STATE_DRAINING;
+}
+
+sub is_closed {
+    my ( $self ) = @_;
+
+    return $self->{state} eq $STATE_CLOSED;
+}
+
+sub is_accepting {
+    my ( $self ) = @_;
+
+    return $self->is_connecting || $self->is_open;
+}
+
+sub _enter_open {
+    my ( $self ) = @_;
+
+    if ( !$self->is_connecting ) {
+        croak "illegal state transition";
+    }
+
+    $self->{state} = $STATE_OPEN;
+
+    return;
+}
+
+sub _enter_draining {
+    my ( $self ) = @_;
+
+    if ( !$self->is_open ) {
+        croak "illegal state transition";
+    }
+
+    if ( @{ $self->{pending} } ) {
+        croak "cannot enter draining state while there are pending queries";
+    }
+
+    $self->{state} = $STATE_DRAINING;
+
+    return;
+}
+
+sub _enter_closed {
+    my ( $self ) = @_;
+
+    if ( $self->is_closed ) {
+        croak "illegal state transition";
+    }
+
+    if ( %{ $self->{timers} } || @{ $self->{pending} } ) {
+        croak "cannot enter closed state while there are pending or inflight queries";
+    }
+
+    $self->{stream}->close_now;    # also removes notifier from dispatcher
+    $self->{state} = $STATE_CLOSED;
+
+    return;
+}
+
+sub _fail_all_tasks {
+    my ( $self, $syscall, $errno ) = @_;
+
+    while ( my $entry = shift @{ $self->{pending} } ) {
+        my $query_id = $entry->[0];
+        $self->_emit_event( $query_id, [ $syscall, $errno ] );
+    }
+
+    for my $query_id ( sort keys %{ $self->{timers} } ) {
+        $self->_terminate_inflight( $query_id, [ $syscall, $errno ] );
+    }
+
+    return;
+}
+
+sub _terminate_inflight {
+    my ( $self, $query_id, $event ) = @_;
+
+    $self->_emit_event( $query_id, $event );
+
+    my $timer = delete $self->{timers}{$query_id};
+    $self->_cancel_timer( $timer );
+
+    if ( %{ $self->{timers} } == 0 && $self->is_draining ) {
+        $self->{stream}->_enter_closed;
+    }
+
+    return;
 }
 
 =head2 dest_id
@@ -359,15 +436,7 @@ Dies if called while there are outstanding tasks.
 sub close_socket {
     my ( $self ) = @_;
 
-    if ( %{ $self->{timers} } || @{ $self->{pending} } ) {
-        croak "close_socket must not be called while there are outstanding tasks";
-    }
-
-    if ( defined $self->{stream} ) {
-        $self->{dispatcher}->remove_notifier( $self->{stream} );
-        $self->{stream}->close_now;
-        $self->{stream} = undef;
-    }
+    $self->_enter_closed;
 
     return;
 }
@@ -396,7 +465,7 @@ sub _emit_event {
     # Mark as reported, and protect against reuse
     $self->{queries}{$query_id} = undef;
 
-    $self->{dispatcher}->add_result( $self->_get_task_id( $query_id ), $event );
+    $self->{dispatcher}->emit_event( $self->_get_task_id( $query_id ), $event );
 
     return;
 }
@@ -407,28 +476,26 @@ sub _send_query {
     my $wire  = $query->to_wire( $query_id );
     my $frame = pack( 'n', length $wire ) . $wire;
 
-    $self->{timers}{$query_id} = $self->_start_timer(
-        $RESPONSE_TIMEOUT_SECONDS,
-        sub {
-            $self->_cancel_timer( delete $self->{timers}{$query_id} );
-            $self->_emit_event( $query_id, [ 'expire', 'TIMEOUT' ] );
-            $self->_retire_stream;
-        }
-    );
-
     $self->{stream}->write(
         $frame,
 
         on_error => sub {
             my ( $stream, $errno ) = @_;
 
-            $self->_cancel_timer( delete $self->{timers}{$query_id} );
-            $self->_emit_event( $query_id, [ 'write', $errno ] );
-            $self->_retire_stream;
+            $self->_terminate_inflight( $query_id, [ 'write', $errno ] );
+            $self->_enter_draining;
         },
     );
 
-    log_exchange $self->_get_task_id( $query_id ), "sent";
+    $self->{timers}{$query_id} = $self->_start_timer(
+        $RESPONSE_TIMEOUT_SECONDS,
+        sub {
+            $self->_terminate_inflight( $query_id, [ 'request', 'TIMEOUT' ] );
+            $self->_enter_draining;
+        }
+    );
+
+    log_exchange $self->_get_task_id( $query_id ), "sent: %s @%s", $self->{queries}{$query_id}->string, $self->{dest_id};
 
     return;
 }
@@ -456,58 +523,8 @@ sub _start_timer {
 sub _cancel_timer {
     my ( $self, $timer ) = @_;
 
-    if ( defined $timer ) {
-        $timer->stop;
-        $self->{dispatcher}->remove_notifier( $timer );
-    }
-
-    return;
-}
-
-sub _retire_stream {
-    my ( $self ) = @_;
-
-    if ( defined $self->{connect_timer} ) {
-        $self->_cancel_timer( $self->{connect_timer} );
-        $self->{connect_timer} = undef;
-    }
-
-    $self->{is_accepting} = 0;
-
-    return;
-}
-
-sub _invalidate_stream {
-    my ( $self, $syscall, $error ) = @_;
-
-    if ( !$self->{is_healthy} ) {
-        return;
-    }
-
-    $self->_retire_stream;
-
-    for my $timer ( values %{ $self->{timers} } ) {
-        $self->_cancel_timer( $timer );
-    }
-    %{ $self->{timers} } = ();
-
-    while ( my $entry = shift @{ $self->{pending} } ) {
-        my $query_id = $entry->[0];
-        $self->_emit_event( $query_id, [ $syscall, $error ] );
-    }
-
-    for my $query_id ( sort { $a <=> $b } keys %{ $self->{queries} } ) {
-        if ( defined $self->{queries}{$query_id} ) {
-            $self->_cancel_timer( delete $self->{timers}{$query_id} );
-            $self->_emit_event( $query_id, [ $syscall, $error ] );
-        }
-    }
-    %{ $self->{queries} } = ();
-
-    $self->close_socket;
-
-    $self->{is_connected} = 0;
-    $self->{is_healthy}   = 0;
+    $timer->stop;
+    $self->{dispatcher}->remove_notifier( $timer );
 
     return;
 }

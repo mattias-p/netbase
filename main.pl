@@ -6,29 +6,27 @@ use Scalar::Util qw( blessed isdual );
 use My::Destination;
 use My::Query;
 use My::Dispatcher;
-use My::Resubmit;
+use My::Retry;
 use My::Util qw( log_exchange );
 
-my $reactor;
-$reactor = My::Dispatcher->new();
-$reactor = My::Resubmit->new( $reactor );
+my $dispatcher;
+$dispatcher = My::Dispatcher->new();
+$dispatcher = My::Retry->new( $dispatcher );
 
 do {
     my $dest        = My::Destination->new( '9.9.9.9', 'tcp' );
     my $query       = My::Query->new( 'exempel.se', 'SOA' );
-    my $exchange_id = $reactor->submit( $dest, $query );
-    log_exchange $exchange_id, "submitted";
+    my $exchange_id = $dispatcher->request( $dest, $query );
 };
 
 do {
     my $dest        = My::Destination->new( '9.9.9.9', 'udp' );
     my $query       = My::Query->new( 'wiki.paivarinta.se', 'A' );
-    my $exchange_id = $reactor->submit( $dest, $query );
-    log_exchange $exchange_id, "submitted";
+    my $exchange_id = $dispatcher->request( $dest, $query );
 };
 
-while ( $reactor->step ) {
-    while ( defined( my $entry = $reactor->next_result ) ) {
+while ( $dispatcher->step ) {
+    while ( defined( my $entry = $dispatcher->next_event ) ) {
         my ( $exchange_id, $result ) = @{$entry};
 
         if ( blessed $result && blessed $result eq 'Zonemaster::LDNS::Packet' ) {

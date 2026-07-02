@@ -17,13 +17,16 @@ use IO::Async::Socket;
 use IO::Async::Timer::Countdown;
 use IO::Socket::INET;
 use My::Query;
-use My::Util qw( get_task_id );
+use My::Util qw( get_task_id log_exchange );
 use Readonly;
-use Scalar::Util qw( refaddr );
-use Socket       qw( SOCK_DGRAM );
+use Socket qw( SOCK_DGRAM );
 use Zonemaster::LDNS::Packet;
 
-Readonly my $QUERY_ID_UBOUND => 65536;
+Readonly my $QUERY_ID_UBOUND   => 65536;
+Readonly my $STATE_UNCONNECTED => 'unconnected';
+Readonly my $STATE_OPEN        => 'open';
+Readonly my $STATE_DRAINING    => 'draining';
+Readonly my $STATE_CLOSED      => 'closed';
 
 =head1 NAME
 
@@ -185,25 +188,14 @@ sub new {
         Type     => SOCK_DGRAM,
     );
 
-    if ( !defined $handle ) {
-        my $addr = $dest->addr;
-        die sprintf( "Could not create UDP socket to %s port %d: %s", $dest->string, $DNS_PORT, $! );
-    }
-
+    my $socket;
+    my $setup_error;
+    my $state;
     my $obj;
-
-    $obj = {
-        socket_id  => $socket_id,
-        dest_id    => $dest->string,
-        dispatcher => $dispatcher,
-
-        is_accepting => 1,
-        is_healthy   => 1,
-        queries      => {},    # query_id => query
-        timers       => {},    # query_id => timer
-        query_ids    => {},    # timer_id => query_id
-
-        socket => IO::Async::Socket->new(
+    if ( defined $handle ) {
+        $state       = $STATE_OPEN;
+        $setup_error = undef;
+        $socket      = IO::Async::Socket->new(
             handle    => $handle,
             autoflush => 1,
 
@@ -221,16 +213,7 @@ sub new {
                 my $query    = $obj->{queries}{$query_id};
 
                 if ( defined $query && $query->matches_question( $reply ) ) {
-                    my $timer    = delete $obj->{timers}{$query_id};
-                    my $timer_id = refaddr $timer ;
-                    $obj->{queries}{$query_id} = undef;
-                    delete $obj->{query_ids}{$timer_id};
-
-                    $timer->stop;
-                    $dispatcher->remove_notifier( $timer );
-
-                    my $exchange_id = get_task_id( $obj->{socket_id}, $reply->id );
-                    $dispatcher->add_result( $exchange_id, $reply );
+                    $obj->_terminate_inflight( $reply->id, $reply );
                 }
             },
 
@@ -238,10 +221,11 @@ sub new {
                 my ( $self, $errno ) = @_;
 
                 if ( is_udp_path_error( $errno ) ) {
-                    $obj->_retire;
+                    $obj->_enter_draining;
                 }
                 else {
-                    $obj->_invalidate( 'recv', $errno );
+                    $obj->_fail_all_tasks( 'recv', $errno );
+                    $obj->_enter_closed;
                 }
             },
 
@@ -252,13 +236,31 @@ sub new {
                     croak "unreachable: request() is responsible for rejecting queries that don't fit";
                 }
                 elsif ( is_udp_path_error( $errno ) ) {
-                    $obj->_retire;
+                    $obj->_enter_draining;
                 }
                 else {
-                    $obj->_invalidate( 'send', $errno );
+                    $obj->_fail_all_tasks( 'send', $errno );
+                    $obj->_enter_closed;
                 }
             },
-        ),
+        );
+    }
+    else {
+        $state       = $STATE_UNCONNECTED;
+        $setup_error = $!;
+        $socket      = undef;
+    }
+
+    $obj = {
+        socket_id   => $socket_id,
+        dest_id     => $dest->string,
+        dispatcher  => $dispatcher,
+        socket      => $socket,
+        setup_error => $setup_error,
+        state       => $state,
+
+        queries => {},    # query_id => query | undef
+        timers  => {},    # query_id => timer
     };
 
     $dispatcher->add_notifier( $obj->{socket} );
@@ -286,84 +288,100 @@ requests.
 sub request {
     my ( $self, $query ) = @_;
 
-    if ( !$self->{is_accepting} ) {
+    if ( !$self->is_accepting ) {
         return;
     }
 
-    my $query_id = int rand $QUERY_ID_UBOUND;
-    for ( 0 .. $QUERY_ID_UBOUND ) {
-        last if !exists $self->{queries}{$query_id};
-        $query_id = ( $query_id + 1 ) % $QUERY_ID_UBOUND;
+    my $query_id = $self->_new_query_id;
+
+    if ( $self->is_unconnected ) {
+        $self->_emit_event( $query_id, $self->{setup_error} );
+        $self->_enter_closed;
+        return $self->_get_task_id( $query_id );
     }
 
     my $wire = $query->to_wire( $query_id );
 
     # TODO: assert that $wire won't cause EMSGSIZE
 
-    my $timer = IO::Async::Timer::Countdown->new(
-        delay => $RESPONSE_TIMEOUT_SECONDS,
+    $self->{queries}{$query_id} = $query;
 
-        on_expire => sub {
-            my ( $timer ) = @_;
-
-            my $timer_id = refaddr( $timer );
-            my $query_id = delete $self->{query_ids}{$timer_id};
-            $self->{queries}{$query_id} = undef;
-            delete $self->{timers}{$query_id};
-
-            $self->{dispatcher}->remove_notifier( $timer );
-
-            my $exchange_id = get_task_id( $self->{socket_id}, $query_id );
-            $self->{dispatcher}->add_result( $exchange_id, [ 'expire', 'TIMEOUT' ] );
-        },
-    );
-
-    my $timer_id = refaddr $timer;
-
-    $self->{queries}{$query_id}   = $query;
-    $self->{timers}{$query_id}    = $timer;
-    $self->{query_ids}{$timer_id} = $query_id;
-
-    $self->{dispatcher}->add_notifier( $timer );
-    $timer->start;
     $self->{socket}->send( $wire );
 
-    my $exchange_id = get_task_id( $self->{socket_id}, $query_id );
+    $self->{timers}{$query_id} = $self->_start_timer(
+        $RESPONSE_TIMEOUT_SECONDS,
+        sub {
+            $self->_terminate_inflight( $query_id, [ 'request', 'TIMEOUT' ] );
+            $self->_enter_draining;
+        }
+    );
+
+    log_exchange $self->_get_task_id( $query_id ), "sent: %s @%s", $query->string, $self->{dest_id};
 
     if ( scalar keys %{ $self->{queries} } >= $MAX_TASKS ) {
-        $self->{is_accepting} = 0;
+        $self->_enter_draining;
     }
 
-    return $exchange_id;
+    return get_task_id( $self->{socket_id}, $query_id );
 }
 
-=head2 is_healthy
-
-Check whether the instance is healthy.
-
-An unhealthy instance will never emit an event again.
-
-=cut
-
-sub is_healthy {
+sub _enter_draining {
     my ( $self ) = @_;
 
-    return $self->{is_healthy};
+    if ( !$self->is_open ) {
+        croak "illegal state transition";
+    }
+
+    $self->{state} = $STATE_DRAINING;
+
+    return;
 }
 
-=head2 is_waiting
-
-Check whether the instance is waiting.
-
-An instance is waiting when it has one or more outstanding tasks for which the query has
-been sent.
-
-=cut
-
-sub is_waiting {
+sub _enter_closed {
     my ( $self ) = @_;
 
-    return %{ $self->{timers} } > 0;
+    if ( $self->is_closed ) {
+        croak "illegal state transition";
+    }
+
+    if ( %{ $self->{timers} } ) {
+        croak "cannot enter closed state while there are inflight queries";
+    }
+
+    $self->{socket}->close_now;    # also removes notifier from dispatcher
+    $self->{state} = $STATE_CLOSED;
+
+    return;
+}
+
+sub is_accepting {
+    my ( $self ) = @_;
+
+    return $self->is_unconnected || $self->is_open;
+}
+
+sub is_unconnected {
+    my ( $self ) = @_;
+
+    return $self->{state} eq $STATE_UNCONNECTED;
+}
+
+sub is_open {
+    my ( $self ) = @_;
+
+    return $self->{state} eq $STATE_OPEN;
+}
+
+sub is_draining {
+    my ( $self ) = @_;
+
+    return $self->{state} eq $STATE_DRAINING;
+}
+
+sub is_closed {
+    my ( $self ) = @_;
+
+    return $self->{state} eq $STATE_CLOSED;
 }
 
 =head2 dest_id
@@ -401,54 +419,7 @@ Dies if called while there are outstanding tasks.
 sub close_socket {
     my ( $self ) = @_;
 
-    if ( %{ $self->{timers} } || @{ $self->{pending} } ) {
-        croak "close_socket must not be called while there are outstanding tasks";
-    }
-
-    if ( defined $self->{socket} ) {
-        $self->{dispatcher}->remove_notifier( $self->{socket} );
-        $self->{socket}->close_now;
-        $self->{socket} = undef;
-    }
-
-    return;
-}
-
-sub _retire {
-    my ( $self ) = @_;
-
-    $self->{is_accepting} = 0;
-
-    return;
-}
-
-sub _invalidate {
-    my ( $self, $syscall, $errno ) = @_;
-
-    for my $query_id ( keys %{ $self->{timers} } ) {
-        $self->_cancel( $query_id, $syscall, $errno );
-    }
-
-    $self->{is_healthy}   = 0;
-    $self->{is_accepting} = 0;
-    %{ $self->{queries} }   = ();
-    %{ $self->{query_ids} } = ();
-    %{ $self->{timers} }    = ();
-
-    $self->close_socket;
-
-    return;
-}
-
-sub _cancel {
-    my ( $self, $query_id, $syscall, $errno ) = @_;
-
-    my $exchange_id = get_task_id( $self->{socket_id}, $query_id );
-    $self->{dispatcher}->add_result( $exchange_id, [ $syscall, $errno ] );
-    my $timer = $self->{timers}{$query_id};
-
-    $timer->stop;
-    $self->{dispatcher}->remove_notifier( $timer );
+    $self->_enter_closed;
 
     return;
 }
@@ -464,6 +435,89 @@ sub is_udp_path_error {
       || $errno eq ENETDOWN
       || $errno eq EACCES    # could also be caused by local policy violation
       || $errno eq EPERM;    # could also be caused by local policy violation
+}
+
+sub _get_task_id {
+    my ( $self, $query_id ) = @_;
+
+    return get_task_id( $self->{socket_id}, $query_id );
+}
+
+sub _new_query_id {
+    my ( $self ) = @_;
+
+    my $start = int rand $QUERY_ID_UBOUND;
+
+    for ( my $query_id = $start ; $query_id < $QUERY_ID_UBOUND ; $query_id++ ) {
+        return $query_id
+          if !exists $self->{queries}{$query_id};
+    }
+
+    for ( my $query_id = 0 ; $query_id < $start ; $query_id++ ) {
+        return $query_id
+          if !exists $self->{queries}{$query_id};
+    }
+
+    croak 'invariant violation: $MAX_TASKS < $QUERY_ID_UBOUND';
+}
+
+sub _start_timer {
+    my ( $self, $delay, $on_expire ) = @_;
+
+    my $timer = IO::Async::Timer::Countdown->new(
+        delay     => $delay,
+        on_expire => $on_expire,
+    );
+
+    $self->{dispatcher}->add_notifier( $timer );
+    $timer->start;
+
+    return $timer;
+}
+
+sub _cancel_timer {
+    my ( $self, $timer ) = @_;
+
+    $timer->stop;
+    $self->{dispatcher}->remove_notifier( $timer );
+
+    return;
+}
+
+sub _terminate_inflight {
+    my ( $self, $query_id, $event ) = @_;
+
+    $self->_emit_event( $query_id, $event );
+
+    my $timer = delete $self->{timers}{$query_id};
+    $self->_cancel_timer( $timer );
+
+    if ( %{ $self->{timers} } == 0 && $self->is_draining ) {
+        $self->{stream}->_enter_closed;
+    }
+
+    return;
+}
+
+sub _emit_event {
+    my ( $self, $query_id, $event ) = @_;
+
+    # Mark as reported, and protect against reuse
+    $self->{queries}{$query_id} = undef;
+
+    $self->{dispatcher}->emit_event( $self->_get_task_id( $query_id ), $event );
+
+    return;
+}
+
+sub _fail_all_tasks {
+    my ( $self, $syscall, $errno ) = @_;
+
+    for my $query_id ( sort keys %{ $self->{timers} } ) {
+        $self->_terminate_inflight( $query_id, [ $syscall, $errno ] );
+    }
+
+    return;
 }
 
 1;
