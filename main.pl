@@ -7,10 +7,21 @@ use My::Destination;
 use My::Query;
 use My::Dispatcher;
 use My::Retry;
+use My::Tcp;
+use My::Udp;
 use My::Util qw( log_exchange );
 
+sub make_channel {
+    my ( $handle, $dest, $channel_id ) = @_;
+
+    return
+        $dest->{proto} eq 'udp' ? My::Udp->new( $handle, $dest, $channel_id )
+      : $dest->{proto} eq 'tcp' ? My::Tcp->new( $handle, $dest, $channel_id )
+      :                           die "unsupported protocol";
+}
+
 my $dispatcher;
-$dispatcher = My::Dispatcher->new();
+$dispatcher = My::Dispatcher->new( \&make_channel );
 $dispatcher = My::Retry->new( $dispatcher );
 
 do {

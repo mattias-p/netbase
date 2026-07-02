@@ -1,6 +1,9 @@
 package My::Udp;
 use v5.26;
 use warnings;
+use Role::Tiny::With;
+
+with 'My::Channel';
 
 use Carp  qw( croak );
 use Errno qw(

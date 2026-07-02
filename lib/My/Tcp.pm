@@ -1,6 +1,9 @@
 package My::Tcp;
 use v5.26;
 use warnings;
+use Role::Tiny::With;
+
+with 'My::Channel';
 
 use Carp qw( croak );
 use IO::Async::Stream;
@@ -254,7 +257,7 @@ sub new {
     return $self;
 }
 
-=head2 $obj->request( $query )
+=head2 request( $query )
 
 Request a DNS exchange.
 
