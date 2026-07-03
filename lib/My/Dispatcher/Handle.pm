@@ -22,16 +22,14 @@ to instantiate it.
 sub _new {
     my ( $class, %args ) = @_;
 
-    my $loop        = delete $args{loop};
-    my $events      = delete $args{events};
-    my $channels    = delete $args{channels};
-    my $num_pending = delete $args{num_pending};
+    my $loop     = delete $args{loop};
+    my $events   = delete $args{events};
+    my $channels = delete $args{channels};
 
     my $obj = {
-        loop        => $loop,
-        events      => $events,
-        channels    => $channels,
-        num_pending => $num_pending,
+        loop     => $loop,
+        events   => $events,
+        channels => $channels,
     };
 
     return bless $obj, $class;
@@ -44,9 +42,10 @@ sub _new {
 Emit an event for a task.
 
 The C<$task_id> must be a task id provided to L<My::Channel/request>.
-The C<$event> must be either a L<Zonemaster::LDNS::Packet> or a C<[funcname, errno |
-string]> arrayref, where funcname is the name of a syscall or similar, and errno is one
-exported by L<Errno>.
+The C<$event> must be either a L<Zonemaster::LDNS::Packet> or a C<[phase name, function
+name, errno | string]> arrayref, where phase name is a channel specific coarse grained
+phase of request processing, function name is the name of a syscall or similar, and errno
+is one exported by L<Errno>.
 
 =cut
 
@@ -59,7 +58,6 @@ sub emit_event {
       or croak "unregistered channel";
 
     push @{ $self->{events} }, [ $task_id, $event ];
-    ${ $self->{num_pending} }--;
 
     log_exchange $task_id, "event %s", brief_event( $event );
 

@@ -47,13 +47,13 @@ while ( $dispatcher->step ) {
             }
         }
         else {
-            my ( $op, $code ) = @{$result};
+            my ( $phase, $op, $code ) = @{$result};
             my $msg =
               isdual $code
               ? sprintf '%s (%d)', $code, $code
               : $code;
 
-            log_exchange $exchange_id, "error: %s: %s", $op, $msg;
+            log_exchange $exchange_id, "error: %s/%s: %s", $phase, $op, $msg;
         }
     }
 }

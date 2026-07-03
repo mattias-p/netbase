@@ -30,6 +30,8 @@ Readonly my $STATE_UNCONNECTED => 'unconnected';
 Readonly my $STATE_OPEN        => 'open';
 Readonly my $STATE_DRAINING    => 'draining';
 Readonly my $STATE_CLOSED      => 'closed';
+Readonly my $PHASE_SETUP       => 'setup';
+Readonly my $PHASE_EXCHANGE    => 'exchange';
 
 =head1 NAME
 
@@ -39,18 +41,20 @@ My::Udp - A class for connected UDP sockets.
 
 =head2 Instance lifecycle
 
-Upon construction, a L<My::Udp> instance immediately opens a UDP socket connected to its server.
-
 A L<My::Udp> instance starts accepting requests immediately upon construction. An instance
 stops accepting requests if an I/O error occurs, or when it has accepted a maximum number of
 requests. Once it has stopped accepting requests, it will never accept a request again.
+
+If there is an error setting up the socket, that is reported in an event for the first
+request, and no more requests are accepted after the first one.
 
 =head2 Task lifecycle
 
 A task is created when a L<My::Udp> instance accepts (returns a task id for) a request (a
 method call) to send a query (a DNS message).
 
-Once a request is accepted, the query is sent immediately.
+Once a request is accepted, the query is sent immediately, provided that the socket setup
+was successful.
 
 Once the query is sent, a deadline is set for the arrival of the response. If the deadline
 is reached before the response, that is considered an error.
@@ -99,7 +103,7 @@ Steps:
 
 =over 4
 
-=item Mark the L<My::Udp> instance as not accepting requests.
+=item Mark the channel as not accepting requests.
 
 =back
 
@@ -125,9 +129,7 @@ Steps:
 
 =item Terminate each outstanding tasks with an event representing the error.
 
-=item Mark the L<My::Udp> instance as not accepting requests.
-
-=item Mark the L<My::Udp> instance as unhealthy.
+=item Mark the channel as not accepting requests.
 
 =back
 
@@ -223,12 +225,10 @@ sub new {
             on_recv_error => sub {
                 my ( $self, $errno ) = @_;
 
-                if ( is_udp_path_error( $errno ) ) {
-                    $obj->_enter_draining;
-                }
-                else {
-                    $obj->_fail_all_tasks( 'recv', $errno );
-                    $obj->_enter_closed;
+                $obj->_stop_accepting;
+
+                if ( !is_udp_path_error( $errno ) ) {
+                    $obj->_fail_all_tasks( $PHASE_EXCHANGE, 'recv', $errno );
                 }
             },
 
@@ -238,19 +238,18 @@ sub new {
                 if ( $errno == EMSGSIZE ) {
                     croak "unreachable: request() is responsible for rejecting queries that don't fit";
                 }
-                elsif ( is_udp_path_error( $errno ) ) {
-                    $obj->_enter_draining;
-                }
-                else {
-                    $obj->_fail_all_tasks( 'send', $errno );
-                    $obj->_enter_closed;
+
+                $obj->_stop_accepting;
+
+                if ( !is_udp_path_error( $errno ) ) {
+                    $obj->_fail_all_tasks( $PHASE_EXCHANGE, 'send', $errno );
                 }
             },
         );
     }
     else {
         $state       = $STATE_UNCONNECTED;
-        $setup_error = $!;
+        $setup_error = [ $PHASE_SETUP, 'socket', $! ];
         $socket      = undef;
     }
 
@@ -266,7 +265,9 @@ sub new {
         timers  => {},    # query_id => timer
     };
 
-    $dispatcher->add_notifier( $obj->{socket} );
+    if ( defined $socket ) {
+        $dispatcher->add_notifier( $socket );
+    }
 
     return bless $obj, $class;
 }
@@ -299,7 +300,9 @@ sub request {
 
     if ( $self->is_unconnected ) {
         $self->_emit_event( $query_id, $self->{setup_error} );
-        $self->_enter_closed;
+
+        $self->_stop_accepting;
+
         return $self->_get_task_id( $query_id );
     }
 
@@ -314,18 +317,42 @@ sub request {
     $self->{timers}{$query_id} = $self->_start_timer(
         $RESPONSE_TIMEOUT_SECONDS,
         sub {
-            $self->_terminate_inflight( $query_id, [ 'request', 'TIMEOUT' ] );
-            $self->_enter_draining;
+            $self->_terminate_inflight( $query_id, [ $PHASE_EXCHANGE, 'timer', 'TIMEOUT' ] );
         }
     );
 
     log_exchange $self->_get_task_id( $query_id ), "sent: %s @%s", $query->string, $self->{dest_id};
 
-    if ( scalar keys %{ $self->{queries} } >= $MAX_TASKS ) {
-        $self->_enter_draining;
+    if ( $self->_is_exhausted ) {
+        $self->_stop_accepting;
     }
 
     return get_task_id( $self->{socket_id}, $query_id );
+}
+
+sub _is_exhausted {
+    my ( $self ) = @_;
+
+    return keys %{ $self->{queries} } >= $MAX_TASKS;
+}
+
+sub _has_inflight {
+    my ( $self ) = @_;
+
+    return %{ $self->{timers} } > 0;
+}
+
+sub _stop_accepting {
+    my ( $self ) = @_;
+
+    if ( $self->_has_inflight ) {
+        $self->_enter_draining;
+    }
+    else {
+        $self->_enter_closed;
+    }
+
+    return;
 }
 
 sub _enter_draining {
@@ -351,7 +378,9 @@ sub _enter_closed {
         croak "cannot enter closed state while there are inflight queries";
     }
 
-    $self->{socket}->close_now;    # also removes notifier from dispatcher
+    if ( defined $self->{socket} ) {
+        $self->{socket}->close_now;    # also removes notifier from dispatcher
+    }
     $self->{state} = $STATE_CLOSED;
 
     return;
@@ -397,34 +426,6 @@ sub dest_id {
     my ( $self ) = @_;
 
     return $self->{dest_id};
-}
-
-=head2 socket
-
-Return the underlying L<IO::Async::Socket>, or C<undef> if the connection is not open.
-
-=cut
-
-sub socket {
-    my ( $self ) = @_;
-
-    return $self->{socket};
-}
-
-=head2 close_socket
-
-Closes the underlying socket.
-
-Dies if called while there are outstanding tasks.
-
-=cut
-
-sub close_socket {
-    my ( $self ) = @_;
-
-    $self->_enter_closed;
-
-    return;
 }
 
 sub is_udp_path_error {
@@ -495,8 +496,8 @@ sub _terminate_inflight {
     my $timer = delete $self->{timers}{$query_id};
     $self->_cancel_timer( $timer );
 
-    if ( %{ $self->{timers} } == 0 && $self->is_draining ) {
-        $self->{stream}->_enter_closed;
+    if ( $self->is_draining && !$self->_has_inflight ) {
+        $self->_enter_closed;
     }
 
     return;
@@ -514,10 +515,10 @@ sub _emit_event {
 }
 
 sub _fail_all_tasks {
-    my ( $self, $syscall, $errno ) = @_;
+    my ( $self, $phase, $syscall, $errno ) = @_;
 
     for my $query_id ( sort keys %{ $self->{timers} } ) {
-        $self->_terminate_inflight( $query_id, [ $syscall, $errno ] );
+        $self->_terminate_inflight( $query_id, [ $phase, $syscall, $errno ] );
     }
 
     return;

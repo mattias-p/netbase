@@ -15,11 +15,11 @@ My::Dispatcher - A class for multiplexing multiple requests across multiple sock
 
 =head1 CONSTRUCTORS
 
-=head2 new()
+=head2 new( $channel_factory )
 
 Construct a new instance.
 
-C<$channel_factory> is a coderef that takes a L<My::Dispatcher::Handle, a
+C<$channel_factory> is a coderef that takes a L<My::Dispatcher::Handle>, a
 L<My::Destination> and a channel id, and returns a L<My::Channel> instance.
 
 The C<$channel_factory> is called whenever a new channel is needed. Channels for the same
@@ -27,7 +27,7 @@ destination are reused until they stop accepting new requests. The next time a q
 the same destination is requested, C<$channel_factory> is called again.
 
 Every time an event is collected, the dispatcher checks if the channel that produced it is
-draining or closed or neither. If draining, it is kept around to produce its last events,
+accepting or closed or neither. If neither, it is kept around to produce its last events,
 but not given any more requests. If closed, the dispatcher drops it.
 
 =cut
@@ -35,16 +35,18 @@ but not given any more requests. If closed, the dispatcher drops it.
 sub new {
     my ( $class, $channel_factory ) = @_;
 
-    my $num_pending = 0;
+    my $handle = My::Dispatcher::Handle->_new(
+        loop     => IO::Async::Loop->new,
+        events   => [],
+        channels => {},                     # channel id => channel
+    );
 
     my $obj = {
         channel_factory    => $channel_factory,
-        loop               => IO::Async::Loop->new,
-        num_pending        => \$num_pending,
-        events             => [],
-        channels           => {},                     # channel_id => channel
-        dest_ids           => {},                     # channel_id => dest_id
-        active_channel_ids => {},                     # dest_id => channel_id
+        handle             => $handle,
+        num_active_tasks   => {},                 # channel id => non-zero uint
+        dest_ids           => {},                 # channel id => dest id
+        active_channel_ids => {},                 # dest id => channel id
         last_socket_id     => 0,
     };
 
@@ -67,11 +69,11 @@ needed.
 sub step {
     my ( $self ) = @_;
 
-    if ( ${ $self->{num_pending} } ) {
-        $self->{loop}->loop_once;
+    if ( %{ $self->{num_active_tasks} } ) {
+        $self->{handle}{loop}->loop_once;
     }
 
-    return ${ $self->{num_pending} } || @{ $self->{events} };
+    return %{ $self->{num_active_tasks} } > 0;
 }
 
 =head2 next_event
@@ -86,24 +88,28 @@ at this moment.
 sub next_event {
     my ( $self ) = @_;
 
-    if ( @{ $self->{events} } ) {
-        my ( $task_id, $event ) = @{ shift @{ $self->{events} } };
+    if ( @{ $self->{handle}{events} } ) {
+        my ( $task_id, $event ) = @{ shift @{ $self->{handle}{events} } };
 
         my $channel_id = $task_id >> 16;
-        my $channel    = $self->{channels}{$channel_id}    #
+        my $channel    = $self->{handle}{channels}{$channel_id}    #
           // croak "unregistered channel";
+        my $dest_id = $self->{dest_ids}{$channel_id};
 
         if (   !$channel->is_accepting
             && exists $self->{active_channel_ids}
-            && $self->{active_channel_ids} == $channel_id )
+            && $self->{active_channel_ids}{$dest_id} == $channel_id )
         {
-            my $dest_id = $self->{dest_ids}{$channel_id};
             delete $self->{active_channel_ids}{$dest_id};
         }
 
-        if ( $channel->is_closed ) {
+        if ( --$self->{num_active_tasks}{$channel_id} == 0 ) {
+            delete $self->{num_active_tasks}{$channel_id};
+        }
+
+        if ( $channel->is_closed && !exists $self->{num_active_tasks}{$channel_id} ) {
             delete $self->{dest_ids}{$channel_id};
-            delete $self->{channels}{$channel_id};
+            delete $self->{handle}{channels}{$channel_id};
         }
 
         return [ $task_id, $event ];
@@ -136,7 +142,10 @@ sub request {
         $task_id = $self->_get_channel( $dest )->request( $query );
     }
 
-    ${ $self->{num_pending} }++;
+    if ( defined $task_id ) {
+        my $channel_id = $task_id >> 16;
+        $self->{num_active_tasks}{$channel_id}++;
+    }
 
     return $task_id;
 }
@@ -159,12 +168,14 @@ sub delay {
     my $timer = IO::Async::Timer::Countdown->new(
         delay     => $delay,
         on_expire => sub {
-            $self->emit_event( $task_id, [ 'delay', 'TIMEOUT' ] );
+            $self->{handle}->emit_event( $task_id, [ 'delay', 'TIMEOUT' ] );
         },
     );
 
-    $self->add_notifier( $timer );
+    $self->{handle}->add_notifier( $timer );
     $timer->start;
+
+    ${ $self->{num_active_tasks} }++;
 
     return $task_id;
 }
@@ -191,27 +202,21 @@ sub _new_timer_id {
 sub _get_channel {
     my ( $self, $dest ) = @_;
 
-    my $channel_id = $self->{active_channel_ids}{ $dest->string };
+    my $dest_id    = $dest->string;
+    my $channel_id = $self->{active_channel_ids}{$dest_id};
     if ( !defined $channel_id ) {
         $channel_id = $self->_new_channel_id;
-        my $handle = My::Dispatcher::Handle->_new(
-            num_pending => $self->{num_pending},
-            channels    => $self->{channels},
-            events      => $self->{events},
-            loop        => $self->{loop},
-        );
 
-        my $channel = $self->{channel_factory}->( $handle, $dest, $channel_id );
+        my $channel = $self->{channel_factory}->( $self->{handle}, $dest, $channel_id );
         croak '$channel_factory returned a value that is not a My::Channel'
           unless Role::Tiny::does_role( $channel, 'My::Channel' );
 
-        my $dest_id = $dest->string;
-        $self->{active_channel_ids}{$dest_id} = $channel_id;
-        $self->{dest_ids}{$channel_id}        = $dest_id;
-        $self->{channels}{$channel_id}        = $channel;
+        $self->{active_channel_ids}{$dest_id}  = $channel_id;
+        $self->{dest_ids}{$channel_id}         = $dest_id;
+        $self->{handle}{channels}{$channel_id} = $channel;
     }
 
-    return $self->{channels}{$channel_id};
+    return $self->{handle}{channels}{$channel_id};
 }
 
 1;

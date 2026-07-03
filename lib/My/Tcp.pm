@@ -17,6 +17,8 @@ Readonly my $STATE_CONNECTING => 'connecting';
 Readonly my $STATE_OPEN       => 'open';
 Readonly my $STATE_DRAINING   => 'draining';
 Readonly my $STATE_CLOSED     => 'closed';
+Readonly my $PHASE_CONNECT    => 'connect';
+Readonly my $PHASE_EXCHANGE   => 'exchange';
 
 =head1 NAME
 
@@ -41,8 +43,8 @@ requests. Once it has stopped accepting requests, it will never accept a request
 A task is created when a L<My::Tcp> instance accepts (returns a task id for) a request (a
 method call) to send a query (a DNS message).
 
-Once a request is accepted, and the L<My::Tcp> instance has established its connection,
-the query is sent immediately.
+Requests are accepted even before the connection is establishd. Those requests are sent as
+soon as the connection is established.
 
 Once the query is sent, a deadline is set for the arrival of the response. If the deadline
 is reached before the response, that is considered an error.
@@ -88,8 +90,6 @@ Steps:
 =item Terminate each outstanding tasks with an event representing the error.
 
 =item Mark the L<My::Tcp> instance as not accepting requests.
-
-=item Mark the L<My::Tcp> instance as unhealthy.
 
 =back
 
@@ -171,8 +171,8 @@ sub new {
     $self->{connect_timer} = $self->_start_timer(
         $CONNECT_TIMEOUT_SECONDS,
         sub {
-            $self->_fail_all_tasks( 'connect', 'TIMEOUT' );
-            $self->_enter_closed;
+            $self->_fail_all_tasks( $PHASE_CONNECT, 'timer', 'TIMEOUT' );
+            $self->_stop_accepting;
         }
     );
 
@@ -188,14 +188,15 @@ sub new {
             my $syscall = shift;
             my $errno   = pop;
 
-            $self->_fail_all_tasks( $syscall, $errno );
-            $self->_enter_closed;
+            $self->_cancel_timer( $self->{connect_timer} );
+            $self->{connect_timer} = undef;
+
+            $self->_fail_all_tasks( $PHASE_CONNECT, $syscall, $errno );
+            $self->_stop_accepting;
         },
 
         on_connected => sub {
             my ( $handle ) = @_;
-
-            $self->_enter_open;
 
             $self->_cancel_timer( $self->{connect_timer} );
             $self->{connect_timer} = undef;
@@ -206,13 +207,13 @@ sub new {
                 on_read_error => sub {
                     my ( $stream, $errno ) = @_;
 
-                    $self->_fail_all_tasks( 'read', $errno );
-                    $self->_enter_closed;
+                    $self->_fail_all_tasks( $PHASE_EXCHANGE, 'read', $errno );
+                    $self->_stop_accepting;
                 },
 
                 on_read_eof => sub {
-                    $self->_fail_all_tasks( 'read', 'EOF' );
-                    $self->_enter_closed;
+                    $self->_fail_all_tasks( $PHASE_EXCHANGE, 'read', 'EOF' );
+                    $self->_stop_accepting;
                 },
 
                 on_read => sub {
@@ -251,6 +252,13 @@ sub new {
 
                 $self->_send_query( $query_id, $query );
             }
+
+            if ( $self->is_exhausted ) {
+                $self->_stop_accepting;
+            }
+            else {
+                $self->_enter_open;
+            }
         },
     );
 
@@ -278,13 +286,14 @@ sub request {
     my ( $self, $query ) = @_;
 
     my $query_id;
-
     if ( $self->is_connecting ) {
         $query_id = $self->_new_query_id;
+
         push @{ $self->{pending} }, [ $query_id, $query ];
     }
     elsif ( $self->is_open ) {
         $query_id = $self->_new_query_id;
+
         $self->_send_query( $query_id, $query );
     }
     else {
@@ -292,11 +301,17 @@ sub request {
     }
 
     $self->{queries}{$query_id} = $query;
-    if ( scalar keys %{ $self->{queries} } >= $MAX_TASKS ) {
-        $self->_enter_draining;
+    if ( $self->is_open && $self->is_exhausted ) {
+        $self->_stop_accepting;
     }
 
     return $self->_get_task_id( $query_id );
+}
+
+sub is_exhausted {
+    my ( $self ) = @_;
+
+    return keys %{ $self->{queries} } >= $MAX_TASKS;
 }
 
 sub is_connecting {
@@ -344,7 +359,7 @@ sub _enter_open {
 sub _enter_draining {
     my ( $self ) = @_;
 
-    if ( !$self->is_open ) {
+    if ( !$self->is_connecting && !$self->is_open ) {
         croak "illegal state transition";
     }
 
@@ -364,26 +379,29 @@ sub _enter_closed {
         croak "illegal state transition";
     }
 
-    if ( %{ $self->{timers} } || @{ $self->{pending} } ) {
+    if ( $self->_has_inflight || @{ $self->{pending} } ) {
         croak "cannot enter closed state while there are pending or inflight queries";
     }
 
-    $self->{stream}->close_now;    # also removes notifier from dispatcher
+    if ( !$self->is_connecting ) {
+        $self->{stream}->close_now;    # also removes notifier from dispatcher
+    }
+
     $self->{state} = $STATE_CLOSED;
 
     return;
 }
 
 sub _fail_all_tasks {
-    my ( $self, $syscall, $errno ) = @_;
+    my ( $self, $phase, $call, $errno ) = @_;
 
     while ( my $entry = shift @{ $self->{pending} } ) {
         my $query_id = $entry->[0];
-        $self->_emit_event( $query_id, [ $syscall, $errno ] );
+        $self->_emit_event( $query_id, [ $phase, $call, $errno ] );
     }
 
     for my $query_id ( sort keys %{ $self->{timers} } ) {
-        $self->_terminate_inflight( $query_id, [ $syscall, $errno ] );
+        $self->_terminate_inflight( $query_id, [ $phase, $call, $errno ] );
     }
 
     return;
@@ -397,8 +415,8 @@ sub _terminate_inflight {
     my $timer = delete $self->{timers}{$query_id};
     $self->_cancel_timer( $timer );
 
-    if ( %{ $self->{timers} } == 0 && $self->is_draining ) {
-        $self->{stream}->_enter_closed;
+    if ( $self->is_draining && !$self->_has_inflight ) {
+        $self->_enter_closed;
     }
 
     return;
@@ -414,34 +432,6 @@ sub dest_id {
     my ( $self ) = @_;
 
     return $self->{dest_id};
-}
-
-=head2 socket
-
-Return the underlying L<IO::Async::Stream>, or C<undef> if the connection is not open.
-
-=cut
-
-sub socket {
-    my ( $self ) = @_;
-
-    return $self->{stream};
-}
-
-=head2 close_socket
-
-Closes the underlying socket.
-
-Dies if called while there are outstanding tasks.
-
-=cut
-
-sub close_socket {
-    my ( $self ) = @_;
-
-    $self->_enter_closed;
-
-    return;
 }
 
 sub _new_query_id {
@@ -483,22 +473,41 @@ sub _send_query {
         $frame,
 
         on_error => sub {
-            my ( $stream, $errno ) = @_;
+            my ( $_stream, $errno ) = @_;
 
-            $self->_terminate_inflight( $query_id, [ 'write', $errno ] );
-            $self->_enter_draining;
+            $self->_stop_accepting;
+            $self->_terminate_inflight( $query_id, [ $PHASE_EXCHANGE, 'write', $errno ] );
         },
     );
 
     $self->{timers}{$query_id} = $self->_start_timer(
         $RESPONSE_TIMEOUT_SECONDS,
         sub {
-            $self->_terminate_inflight( $query_id, [ 'request', 'TIMEOUT' ] );
-            $self->_enter_draining;
+            $self->_stop_accepting;
+            $self->_terminate_inflight( $query_id, [ $PHASE_EXCHANGE, 'timer', 'TIMEOUT' ] );
         }
     );
 
-    log_exchange $self->_get_task_id( $query_id ), "sent: %s @%s", $self->{queries}{$query_id}->string, $self->{dest_id};
+    log_exchange $self->_get_task_id( $query_id ), "sent: %s @%s", $query->string, $self->{dest_id};
+
+    return;
+}
+
+sub _has_inflight {
+    my ( $self ) = @_;
+
+    return %{ $self->{timers} } > 0;
+}
+
+sub _stop_accepting {
+    my ( $self ) = @_;
+
+    if ( $self->_has_inflight ) {
+        $self->_enter_draining;
+    }
+    else {
+        $self->_enter_closed;
+    }
 
     return;
 }
